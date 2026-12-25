@@ -46,9 +46,11 @@ meta {
   nofile_limit    = 4096
   fetch_timeout_s = 120
 
-  # Decentralized Tangled AUR integration (powered by the optional `maur-tangled` companion):
+  # Remote package sources (AUR, decentralized Tangled, and GitHub):
   # Defaults to ["aur"] when `maur-tangled` is absent and ["aur", "tangled"] when installed.
-  # sources              = ["aur", "tangled"]
+  # Explicit gh:<owner>/<repo>, github/<owner>/<repo>, https://github.com/..., and --github
+  # always work even without adding "github" to default sources.
+  # sources              = ["aur", "tangled", "github"]
   # tangled_helper       = "maur-tangled"
   # tangled_appview      = "https://api.tangled.org"
   # tangled_knot         = "knot1.tangled.sh"

@@ -19,7 +19,7 @@ maur review --history --builds yay   # inspect Checkpoint 2 build receipts & .MT
 - **Delegates to `pacman`, packs natively:** delegates all system DB queries and transactions to `pacman` and `vercmp` (without linking `libalpm`), with familiar pacman-style flags (`maur`, `-Syu`, `-Sua`, `-S`, `-Ss`, `-Si`, `-Q*`, `-R*`). Produces root-owned `.pkg.tar.zst` archives via unprivileged `map_root=true` + `bsdtar` (without `fakeroot`).
 - **Rootless `pivot_root` + PID-1 `/proc` + Landlock + seccomp sandboxing by default:** splits builds across bounded `fetch`, native `download`/`verify`/`extract`, `prepare`, strictly offline `build`/`check` (where host `/home`, `/root`, `/run`, `/dev/dri`, and unrelated `/opt/*` are `ENOENT`, PID-1 private `/proc` atomically reaps orphan build children, and optional `seccomp_deny` stacks extra syscall denies), and offline `package`/`tidy`/`pack` stages.
 - **Canonical executable `plan.kl` (`maur.plan/v1`):** compiles both legacy `PKGBUILD` repos and native declarative `KBUILD.kl` recipes into parseable multi-entry `kline` assembly—verifiable with `kline check --bounded -` and `kline verify`, inspectable in `maur shell`, and steppable via `maur build --step` (`[d]ebug`, `[o]ps`, `seccomp_unotify` denial reports, and per-package grants persisted in `caps/<pkg>.kl`).
-- **Decentralized Tangled AUR support (`tangled/`, `maur-tangled`):** discover (`maur search --tangled`), inspect anonymously with two-sided PLC/PDS provenance (`maur inspect kzhrv.tngl.sh/kline`), install (`maur -S kzhrv.tngl.sh/kline`), star (`maur vote`), comment (`maur feedback`), and publish (`maur init`, `maur push`) package repositories hosted on Tangled knots alongside classic AUR.
+- **Multi-forge package discovery, provenance & sync (AUR, Tangled, GitHub):** discover (`maur search --tangled`, `--github`), inspect anonymously without cloning or shell execution (`maur inspect aur/bb-desktop-bin`, `maur inspect kzhrv.tngl.sh/kline`, `maur inspect gh:kzhrv/kline`), install (`maur -S`), verify permanent provenance (`did:plc:...` on Tangled, immutable numeric `repo_id`/`owner_id` on GitHub in `bindings.json`), read/post canonical cross-forge feedback (`maur feedback list aur/bb-desktop-bin`), and run all-or-nothing multi-forge pushes (`maur init`, `maur push` across Tangled, GitHub, and AUR SSH).
 - **Hardened batch review & approve-only 2-checkpoint `ledger.git`:** isolates `git`, hides raw `.SRCINFO` churn while surfacing dependency/PGP and `Kline.Backend.Verify`-backed `plan_delta` changes, enforces SHA-256 TOCTOU checks, supports external diff reviewers (e.g. `aur-diff-check` / Jev), records Checkpoint 1 (`pkg/<pkg>`) + Checkpoint 2 (`builds/<pkg>` with `.PKGINFO`, `.MTREE`, and risk flags), and computes cumulative boiling-frog diffs (`--window <N>`, `--from-anchor`) even after `maur clean --all`.
 
 ## Install & Quick Start
@@ -39,17 +39,20 @@ make install-tangled PREFIX="$HOME/.local"
 ```
 *(Ensure `~/.local/bin` is on `PATH`, or install system-wide with `sudo make install PREFIX=/usr SKIP_BUILD=1` and `sudo make install-tangled PREFIX=/usr`.)*
 
-### Installing Packages from Tangled
+### Installing Packages from AUR, Tangled & GitHub
 
 ```sh
-# Works anonymously (no account needed):
+# Zero-execution inspection across all three forges (works anonymously):
+maur inspect aur/bb-desktop-bin
 maur inspect kzhrv.tngl.sh/kline
-maur plan    kzhrv.tngl.sh/kline | kline check --bounded -
+maur inspect gh:kzhrv/kline
+maur plan    gh:kzhrv/kline | kline check --bounded -
 maur -S      kzhrv.tngl.sh/kline        # add --sandbox-rx=~/.ghcup if using ghcup
 
 # Authenticate with your AT Protocol handle for Tangled code search, voting, feedback & pushing:
 maur auth login <your-handle>
 maur search --tangled kline
+maur search --github  kline
 ```
 
 ### Development & Self-Hosting

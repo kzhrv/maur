@@ -7,6 +7,7 @@ module Maur.Xdata
   , upsertPkgbuildFeedbackXdata
   , readKbuildFeedbackMeta
   , upsertKbuildFeedbackMeta
+  , extractFeedbackUriRepoDid
   , checkDualRecipeParityMeta
   , checkLocalDualRecipeParity
   , scaffoldKbuildTemplate
@@ -293,6 +294,16 @@ upsertKbuildFeedbackMeta src uri mTitle =
     isFeedbackMetaLine ln =
       let s = T.stripStart ln
       in "feedback_uri" `T.isPrefixOf` s || "feedback_title" `T.isPrefixOf` s
+
+-- | Extract the Tangled repository DID from a canonical AT-URI
+-- (@at://did:plc:.../org.tangled.track.ticket/<rkey>@).
+extractFeedbackUriRepoDid :: Text -> Maybe Text
+extractFeedbackUriRepoDid raw = do
+  rest <- T.stripPrefix "at://" (T.strip raw)
+  let (did, afterDid) = T.breakOn "/" rest
+  if "did:" `T.isPrefixOf` did && "/org.tangled.track.ticket/" `T.isPrefixOf` afterDid
+    then Just did
+    else Nothing
 
 -- | Pure zero-execution parity check comparing @KBUILD.kl@ @meta@ against
 -- @.SRCINFO@ and lexical @PKGBUILD@ @xdata@.

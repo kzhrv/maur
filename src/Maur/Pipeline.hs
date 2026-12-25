@@ -39,7 +39,7 @@ import Maur.Kbuild (autoPrepareProg)
 import Maur.Pacman (pacmanInstallPkgFilesProg, pacmanSyncUpgradeProg)
 import Maur.Recipe (Recipe (..), recipeBaseName, recipeDir, recipeSources, recipeValidPgpKeys)
 import Maur.Sandbox (buildSandbox, fetchSandbox, prepareSandbox, stageEnvPrefix)
-import Maur.Source (SourceId (..), sanitizeDid, sourceKey, tangledCloneDir)
+import Maur.Source (SourceId (..), githubCloneDir, sanitizeDid, sourceKey, tangledCloneDir)
 import Maur.Tangled (TangledPushToken (..))
 
 -- | Stage 0: @sync@ — official Arch repo upgrade via @sudo pacman -Syu@ (or
@@ -88,10 +88,32 @@ stageFetchSource
 stageFetchSource cfg (AurSource base) _ _ _ _ = stageFetch cfg base
 stageFetchSource _ (LocalSource _) _ _ _ _    = closed (exit 0)
 stageFetchSource cfg src@(TangledSource repoDid _) gitUrl mRef mOid mPushToken =
-  let cloneRoot = cfgCacheDir cfg </> "packages" </> "tangled"
-      repoDir   = tangledCloneDir (cfgCacheDir cfg) repoDid
-      lockKey   = sanitizeDid repoDid
-      sKey      = sourceKey src
+  stageFetchGitRepo cfg src
+    (cfgCacheDir cfg </> "packages" </> "tangled")
+    (tangledCloneDir (cfgCacheDir cfg) repoDid)
+    (sanitizeDid repoDid)
+    gitUrl mRef mOid mPushToken
+stageFetchSource cfg src@(GithubSource owner repo _) gitUrl mRef mOid mPushToken =
+  stageFetchGitRepo cfg src
+    (cfgCacheDir cfg </> "packages" </> "github")
+    (githubCloneDir (cfgCacheDir cfg) owner repo)
+    ("github--" <> sanitizeDid (owner <> "--" <> repo))
+    gitUrl mRef mOid mPushToken
+
+stageFetchGitRepo
+  :: KlineTerm r
+  => MaurConfig
+  -> SourceId
+  -> FilePath
+  -> FilePath
+  -> Text
+  -> Text
+  -> Maybe Text
+  -> Maybe Text
+  -> Maybe TangledPushToken
+  -> Closed r
+stageFetchGitRepo cfg src cloneRoot repoDir lockKey gitUrl mRef mOid mPushToken =
+  let sKey      = sourceKey src
       credArgs  = case mPushToken of
         Nothing -> []
         Just tok ->

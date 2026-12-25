@@ -73,9 +73,11 @@ parseTrackingMode raw = case T.toLower (T.strip raw) of
   _                -> Nothing
 
 data PkgBinding = PkgBinding
-  { pbSourceKind      :: !Text          -- ^ @"tangled"@ or @"aur"@
+  { pbSourceKind      :: !Text          -- ^ @"tangled"@, @"github"@, or @"aur"@
   , pbSourceKey       :: !Text          -- ^ Flat 'sourceKey' matching ledger/caps/reviewed
   , pbRepoDid         :: !(Maybe Text)  -- ^ Repository DID for Tangled packages
+  , pbGithubRepoId    :: !(Maybe Text)  -- ^ Permanent numeric GitHub repository ID (detects repo swaps)
+  , pbGithubOwnerId   :: !(Maybe Text)  -- ^ Permanent numeric GitHub owner ID (detects transfers)
   , pbPkgDir          :: !Text          -- ^ Normalized @pkg_dir@ (@""@ for repo root)
   , pbPkgBase         :: !Text          -- ^ Arch @pkgbase@
   , pbKnotHost        :: !(Maybe Text)
@@ -102,6 +104,7 @@ bindingSourceId :: PkgBinding -> Maybe SourceId
 bindingSourceId b = case pbSourceKind b of
   "aur"     -> Just (AurSource (pbPkgBase b))
   "tangled" -> TangledSource <$> pbRepoDid b <*> pure (pbPkgDir b)
+  "github"  -> GithubSource <$> pbOwnerHandle b <*> pbSlug b <*> pure (pbPkgDir b)
   _         -> Nothing
 
 renderMaybeStr :: Maybe Text -> Text
@@ -113,6 +116,8 @@ renderBindingJson b =
     <> "\"source_kind\":"       <> renderJsonStr (pbSourceKind b)
     <> ",\"source_key\":"       <> renderJsonStr (pbSourceKey b)
     <> ",\"repo_did\":"         <> renderMaybeStr (pbRepoDid b)
+    <> maybe "" (\rid -> ",\"github_repo_id\":" <> renderJsonStr rid) (pbGithubRepoId b)
+    <> maybe "" (\oid -> ",\"github_owner_id\":" <> renderJsonStr oid) (pbGithubOwnerId b)
     <> ",\"pkg_dir\":"          <> renderJsonStr (pbPkgDir b)
     <> ",\"pkgbase\":"          <> renderJsonStr (pbPkgBase b)
     <> ",\"knot_host\":"        <> renderMaybeStr (pbKnotHost b)
@@ -166,6 +171,8 @@ parseBindingVal pkgNm v = do
     { pbSourceKind      = kind
     , pbSourceKey       = skey
     , pbRepoDid         = optStr "repo_did"
+    , pbGithubRepoId    = optStr "github_repo_id"
+    , pbGithubOwnerId   = optStr "github_owner_id"
     , pbPkgDir          = fromMaybe "" (optStr "pkg_dir")
     , pbPkgBase         = base
     , pbKnotHost        = optStr "knot_host"

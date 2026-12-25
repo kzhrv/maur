@@ -78,19 +78,25 @@ Show package metadata.
 .B \-Si
 queries official repositories as well as AUR.
 .TP
-.BI inspect " <dir|tangled-ref>"
+.BI inspect " <dir|aur/<pkg>|tangled-ref|github-ref>"
 Inspect a local
 .BR PKGBUILD / .SRCINFO
 or
 .B KBUILD.kl
-directory—or a remote Tangled reference
+directory, a remote AUR package
+.RI ( aur/<pkg> ),
+a remote Tangled reference
 .RI ( did:plc:... ,
 .IR owner/slug ,
-.IR owner/slug//dir@ref )—statically
-without cloning or executing shell code.
+.IR owner/slug//dir@ref ),
+or a remote GitHub reference
+.RI ( github/<owner>/<repo> ,
+.IR gh:<owner>/<repo> ,
+.IR https://github.com/<owner>/<repo> )
+statically without cloning or executing shell code.
 .TP
 .BI get " <ref> [dest]" ", \-G <ref> [dest]"
-Clone an AUR or Tangled package repository locally without installing.
+Clone an AUR, Tangled, or GitHub package repository locally without installing.
 .TP
 .BI auth " <login|status|switch|logout|setup-git>"
 Manage isolated AT Protocol sessions in
@@ -121,6 +127,13 @@ issue thread (stored in
 and/or
 .B PKGBUILD
 .I xdata ).
+Works across Tangled, AUR
+.RI ( aur/<pkg> ),
+and GitHub
+.RI ( gh:<owner>/<repo> )
+references whenever a canonical
+.I feedback_uri
+is declared.
 .TP
 .BI init " [<name>] [--here] [--aur] [--github[=<o/r>]] [--no-tangled] [--kbuild-only|--pkgbuild-only] [--knot <h>] [--local-only] [--no-feedback]"
 Initialize a package Git repository (scaffolding both

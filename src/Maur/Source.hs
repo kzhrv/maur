@@ -12,6 +12,7 @@ module Maur.Source
   , sourceKindText
   , renderSourceId
   , tangledCloneDir
+  , githubCloneDir
   , sourceWorkDir
   , parseTargetRef
   , classifyTargetRef
@@ -35,15 +36,17 @@ maxPkgDirBytes = 256
 
 -- | Canonical immutable identity of a package source.
 data SourceId
-  = AurSource     !Text          -- ^ Classic AUR @pkgbase@ (e.g. @"yay"@)
-  | TangledSource !Text !Text    -- ^ @(repoDid, normalizedPkgDir)@ (@""@ for repo root)
-  | LocalSource   !FilePath      -- ^ Canonical local directory path
+  = AurSource     !Text               -- ^ Classic AUR @pkgbase@ (e.g. @"yay"@)
+  | TangledSource !Text !Text         -- ^ @(repoDid, normalizedPkgDir)@ (@""@ for repo root)
+  | GithubSource  !Text !Text !Text   -- ^ @(ownerLower, repoLower, normalizedPkgDir)@
+  | LocalSource   !FilePath           -- ^ Canonical local directory path
   deriving (Eq, Ord, Show)
 
 -- | Parsed CLI or provider target reference prior to resolution.
 data TargetRef
   = RefBare         !Text                            -- ^ Bare @pkgname@/@pkgbase@ (e.g. @"ripgrep"@)
   | RefAur          !Text                            -- ^ Explicit @"aur/<name>"@
+  | RefGithub       !Text !Text !Text !(Maybe Text)  -- ^ @github/<owner>/<repo>@, @gh:<owner>/<repo>@, or @https://github.com/...@
   | RefTangledDid   !Text !Text !(Maybe Text)        -- ^ @did:plc:<repo>[//<pkg_dir>][@<git_ref>]@
   | RefTangledNamed !Text !Text !Text !(Maybe Text)  -- ^ @[@]<owner>/<slug>[//<pkg_dir>][@<git_ref>]@
   | RefTangledUrl   !Text !Text !(Maybe Text)        -- ^ @https://tangled.org/...@ or knot URL
@@ -113,32 +116,47 @@ sourceKey (AurSource base) = base
 sourceKey (TangledSource did "") = "tangled--" <> sanitizeDid did
 sourceKey (TangledSource did dir) =
   "tangled--" <> sanitizeDid did <> "--" <> slugHint dir <> "-" <> T.take 8 (sha256Hex (TE.encodeUtf8 dir))
+sourceKey (GithubSource owner repo "") =
+  "github--" <> sanitizeDid (T.toLower owner) <> "--" <> sanitizeDid (T.toLower repo)
+sourceKey (GithubSource owner repo dir) =
+  "github--" <> sanitizeDid (T.toLower owner) <> "--" <> sanitizeDid (T.toLower repo)
+    <> "--" <> slugHint dir <> "-" <> T.take 8 (sha256Hex (TE.encodeUtf8 dir))
 sourceKey (LocalSource p) = T.pack (takeFileName p)
 
 sourceKindText :: SourceId -> Text
 sourceKindText AurSource {}     = "aur"
 sourceKindText TangledSource {} = "tangled"
+sourceKindText GithubSource {}  = "github"
 sourceKindText LocalSource {}   = "local"
 
 renderSourceId :: SourceId -> Text
-renderSourceId (AurSource base)      = "aur/" <> base
-renderSourceId (TangledSource did "") = did
-renderSourceId (TangledSource did d) = did <> "//" <> d
-renderSourceId (LocalSource p)       = T.pack p
+renderSourceId (AurSource base)         = "aur/" <> base
+renderSourceId (TangledSource did "")   = did
+renderSourceId (TangledSource did d)    = did <> "//" <> d
+renderSourceId (GithubSource o r "")    = "github/" <> o <> "/" <> r
+renderSourceId (GithubSource o r d)     = "github/" <> o <> "/" <> r <> "//" <> d
+renderSourceId (LocalSource p)          = T.pack p
 
 -- | Shared Git clone directory for a Tangled repository (cloned once per @repo_did@).
 tangledCloneDir :: FilePath -> Text -> FilePath
 tangledCloneDir cacheDir repoDid =
   cacheDir </> "packages" </> "tangled" </> T.unpack (sanitizeDid repoDid)
 
+-- | Shared Git clone directory for a GitHub repository (cloned once per @owner/repo@).
+githubCloneDir :: FilePath -> Text -> Text -> FilePath
+githubCloneDir cacheDir owner repo =
+  cacheDir </> "packages" </> "github"
+    </> T.unpack (sanitizeDid (T.toLower owner) <> "--" <> sanitizeDid (T.toLower repo))
+
 -- | Build work directory for a 'SourceId':
 -- * AUR: @$XDG_CACHE_HOME/maur/packages/<pkgbase>@ (unchanged)
--- * Tangled: @$XDG_CACHE_HOME/maur/work/<sourceKey>@ (clean materialized archive)
+-- * Tangled / GitHub: @$XDG_CACHE_HOME/maur/work/<sourceKey>@ (clean materialized archive)
 -- * Local: the directory itself
 sourceWorkDir :: FilePath -> SourceId -> FilePath
-sourceWorkDir cacheDir (AurSource base)      = cacheDir </> "packages" </> T.unpack base
-sourceWorkDir cacheDir s@(TangledSource _ _) = cacheDir </> "work" </> T.unpack (sourceKey s)
-sourceWorkDir _        (LocalSource p)       = p
+sourceWorkDir cacheDir (AurSource base)        = cacheDir </> "packages" </> T.unpack base
+sourceWorkDir cacheDir s@(TangledSource _ _)   = cacheDir </> "work" </> T.unpack (sourceKey s)
+sourceWorkDir cacheDir s@(GithubSource _ _ _)  = cacheDir </> "work" </> T.unpack (sourceKey s)
+sourceWorkDir _        (LocalSource p)         = p
 
 -- | Purely parse a CLI target reference string into 'TargetRef'.
 parseTargetRef :: Text -> Either Text TargetRef
@@ -162,13 +180,19 @@ parseTargetRef raw0 =
                explDir <- case mExplDir of
                  Nothing -> Right Nothing
                  Just d  -> Just <$> normalizePkgDir False d
-               if "did:" `T.isPrefixOf` base
-                 then parseDidBased base explDir mRef
-                 else if T.any (== '/') base
-                   then parseNamedBased base explDir mRef
-                   else case (explDir, mRef) of
-                     (Nothing, Nothing) -> Right (RefBare raw)
-                     _ -> Left ("bare package name cannot carry //dir or @ref: " <> raw)
+               if "gh:" `T.isPrefixOf` base
+                 then parseGithubBased (T.drop 3 base) explDir mRef
+                 else if "github:" `T.isPrefixOf` base
+                   then parseGithubBased (T.drop 7 base) explDir mRef
+                   else if "github/" `T.isPrefixOf` base
+                     then parseGithubBased (T.drop 7 base) explDir mRef
+                     else if "did:" `T.isPrefixOf` base
+                       then parseDidBased base explDir mRef
+                       else if T.any (== '/') base
+                         then parseNamedBased base explDir mRef
+                         else case (explDir, mRef) of
+                           (Nothing, Nothing) -> Right (RefBare raw)
+                           _ -> Left ("bare package name cannot carry //dir or @ref: " <> raw)
 
 isExplicitLocalPath :: Text -> Bool
 isExplicitLocalPath s =
@@ -189,13 +213,30 @@ parseUrlRef raw = do
       path1 = T.dropWhile (== '/') path0
       (basePath, mExplDir) = splitDoubleSlash path1
   if T.null host || T.null basePath
-    then Left ("invalid Tangled URL reference: " <> raw)
+    then Left ("invalid URL reference: " <> raw)
     else do
-      pkgDir <- case mExplDir of
-        Nothing -> Right ""
-        Just d  -> normalizePkgDir False d
-      let cleanUrl = scheme <> host <> "/" <> T.dropWhileEnd (== '/') basePath
-      Right (RefTangledUrl cleanUrl pkgDir mRef)
+      explDir <- case mExplDir of
+        Nothing -> Right Nothing
+        Just d  -> Just <$> normalizePkgDir False d
+      if T.toLower host == "github.com"
+        then parseGithubBased basePath explDir mRef
+        else do
+          let pkgDir = maybe "" id explDir
+              cleanUrl = scheme <> host <> "/" <> T.dropWhileEnd (== '/') basePath
+          Right (RefTangledUrl cleanUrl pkgDir mRef)
+
+parseGithubBased :: Text -> Maybe Text -> Maybe Text -> Either Text TargetRef
+parseGithubBased base explDir mRef =
+  let (rawOwner, rest0) = T.breakOn "/" (T.dropWhile (== '/') base)
+      owner = T.toLower (T.strip rawOwner)
+  in if T.null owner
+        || T.null rest0
+        || not (T.all (\c -> isAlphaNum c || c == '-' || c == '_') owner)
+       then Left ("invalid GitHub reference (expected <owner>/<repo>): " <> base)
+       else do
+         (slug, inlineDir) <- splitSlugAndDir (T.drop 1 rest0)
+         pkgDir <- mergeDirSpecs explDir inlineDir
+         Right (RefGithub owner (T.toLower slug) pkgDir mRef)
 
 parseDidBased :: Text -> Maybe Text -> Maybe Text -> Either Text TargetRef
 parseDidBased base explDir mRef =

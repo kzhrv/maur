@@ -36,7 +36,7 @@ import Kline.Frontend.Lower (lowerScript)
 import Kline.Frontend.Span (formatDiag)
 import Kline.Hooks (loadModuleFile)
 
-import Maur.Aur (AurPkg (..), aurGitUrl, aurInfo, aurSearch, sortSearchResults)
+import Maur.Aur (AurPkg (..), AurRemoteRecipe (..), aurGitUrl, aurInfo, aurSearch, fetchAurRemoteRecipe, sortSearchResults)
 import Maur.Bindings
   ( BindingsStore (..)
   , PkgBinding (..)
@@ -94,6 +94,15 @@ import Maur.Forge
   , selectPushRemotes
   , validateAurPushRemote
   )
+import Maur.Github
+  ( GithubRemoteRecipe (..)
+  , GithubResolvedRepo (..)
+  , GithubSearchHit (..)
+  , fetchGithubRemoteRecipe
+  , githubFetchToken
+  , githubResolve
+  , githubSearch
+  )
 import Maur.Graph
   ( BuildPlan (..)
   , DepEnv (..)
@@ -105,6 +114,7 @@ import Maur.Graph
   , aurPkgToMeta
   , classifyTangledDepChoice
   , emptyUnifiedDepEnv
+  , githubRecipeToMeta
   , planBuildOrder
   , planUnifiedBuildOrder
   , resolveDepEnv
@@ -208,6 +218,7 @@ import Maur.Source
   ( SourceId (..)
   , TargetRef (..)
   , classifyTargetRef
+  , githubCloneDir
   , mergeGitRefOverride
   , mergePkgDirOverride
   , parseTargetRef
@@ -255,6 +266,7 @@ import Maur.Tangled
 import Maur.Xdata
   ( XdataResult (..)
   , checkLocalDualRecipeParity
+  , extractFeedbackUriRepoDid
   , parsePkgbuildXdata
   , readKbuildFeedbackMeta
   , scaffoldKbuildTemplate
@@ -281,12 +293,12 @@ usage = unlines
   , "  maur [upgrade flags]                 Full system + AUR upgrade (same as -Syu / upgrade)"
   , "  maur upgrade [flags]                 Official pacman -Syu + AUR upgrade"
   , "  maur -Syu | -Syyu | -Sua [flags]     Pacman-style full / refresh / AUR-only upgrade"
-  , "  maur -S | install [flags] <ref...>   Install official, AUR, and/or Tangled packages"
-  , "  maur build [flags] <ref...>          Build AUR/Tangled/local packages in rootless sandbox (add --install)"
-  , "  maur -Ss [--tangled|--aur] <q...>    Search official repos + AUR + Tangled"
-  , "  maur search [--tangled|--aur] <q...> Search AUR and/or Tangled"
-  , "  maur -Si | info <ref...>             Show package metadata & verified Tangled provenance"
-  , "  maur -G | get <ref> [dest]           Clone an AUR or Tangled package repo locally"
+  , "  maur -S | install [flags] <ref...>   Install official, AUR, Tangled, and/or GitHub packages"
+  , "  maur build [flags] <ref...>          Build AUR/Tangled/GitHub/local packages in rootless sandbox (add --install)"
+  , "  maur -Ss [--tangled|--aur|--github] <q...> Search official repos + AUR + Tangled + GitHub"
+  , "  maur search [--tangled|--aur|--github] <q...> Search AUR, Tangled, and/or GitHub"
+  , "  maur -Si | info <ref...>             Show package metadata & verified provenance"
+  , "  maur -G | get <ref> [dest]           Clone an AUR, Tangled, or GitHub package repo locally"
   , "  maur auth <login|status|switch|logout|setup-git> Manage Tangled ATProto sessions & git credentials"
   , "  maur sources [list|verify|prune]     Inspect, verify, or prune local bindings.json provenance"
   , "  maur vote [--dedup] <ref>            Explicitly star a Tangled repository on your PDS"
@@ -306,12 +318,12 @@ usage = unlines
   , "  maur review --anchor <pkg>           Move anchor/<pkg> tag to latest approved ledger commit"
   , "  maur review --reset <pkg|--all>      Clear mutable reviewed commit watermarks (ledger.git preserved)"
   , "  maur config                          Show active resolved configuration (including config.kl & caps/*.kl)"
-  , "  maur inspect <dir|tangled-ref>       Statically inspect PKGBUILD/.SRCINFO or KBUILD.kl (zero execution)"
+  , "  maur inspect <dir|aur/<p>|tangled|github> Statically inspect PKGBUILD/.SRCINFO or KBUILD.kl (zero execution)"
   , "  maur plan [flags] <ref|dir>          Emit canonical executable multi-entry kline plan.kl"
   , "  maur shell [flags] <ref|dir> [entry] Open interactive kline sandbox shell for a plan.kl entry"
   , "                                       (default entry: build; add --from-ledger or --from-build)"
   , "  maur fetch <ref>                     Clone/update AUR or Tangled repo inside the fetch sandbox"
-  , "  maur checkupdates [--devel] [--tangled|--aur] Check installed AUR and bound Tangled packages"
+  , "  maur checkupdates [--devel] [--tangled|--aur|--github] Check installed AUR, Tangled, and GitHub packages"
   , "  maur clean [--all] [--dry-run]       Remove build artifacts (or --all cached repos)"
   , "  maur pack <dir> <pkgdir> [out]       Generate .PKGINFO and pack root-owned .pkg.tar.zst"
   , "  maur completions bash|zsh|fish       Print shell completion script to stdout"
@@ -319,7 +331,7 @@ usage = unlines
   , ""
   , "Flags:"
   , "  --aur-only / --repo-only             Limit upgrade to AUR/Tangled or official repos"
-  , "  --tangled / --aur                    Scope search, install, upgrade, or checkupdates to one source"
+  , "  --tangled / --aur / --github         Scope search, install, upgrade, or checkupdates to one source"
   , "  --account=<handle|did>               Acting AT Protocol account for Tangled operations"
   , "  --dir=<pkg_dir> / --branch=<ref>     Explicit Tangled monorepo subdirectory or git ref override"
   , "  --devel                              Also check floating git+ VCS packages (or MAUR_DEVEL=1)"
@@ -366,6 +378,7 @@ dieTangled err = dieCode (tangledExitCode err) (renderTangledError err)
 effectiveSources :: SourceScope -> MaurConfig -> [Text]
 effectiveSources ScopeAurOnly     _   = ["aur"]
 effectiveSources ScopeTangledOnly _   = ["tangled"]
+effectiveSources ScopeGithubOnly  _   = ["github"]
 effectiveSources ScopeDefault     cfg = cfgSources cfg
 
 isTangledTargetRef :: TargetRef -> Bool
@@ -373,6 +386,10 @@ isTangledTargetRef RefTangledDid {}   = True
 isTangledTargetRef RefTangledNamed {} = True
 isTangledTargetRef RefTangledUrl {}   = True
 isTangledTargetRef _                  = False
+
+isGithubTargetRef :: TargetRef -> Bool
+isGithubTargetRef RefGithub {} = True
+isGithubTargetRef _            = False
 
 exitInt :: Int -> IO a
 exitInt 0 = exitWith ExitSuccess
@@ -412,6 +429,7 @@ ensureWorkDirs :: MaurConfig -> IO ()
 ensureWorkDirs cfg = do
   createDirectoryIfMissing True (cfgCacheDir cfg </> "packages")
   createDirectoryIfMissing True (cfgCacheDir cfg </> "packages" </> "tangled")
+  createDirectoryIfMissing True (cfgCacheDir cfg </> "packages" </> "github")
   createDirectoryIfMissing True (cfgCacheDir cfg </> "work")
   createDirectoryIfMissing True (cfgStateDir cfg </> "reviewed")
   createDirectoryIfMissing True (cfgStateDir cfg </> "vcs")
@@ -705,24 +723,24 @@ executeAurPlan cfg plan keepExplicit vcsMap doInstall = do
   ensureWorkDirs cfg
   let aurOrder = bpAurOrder plan
 
-  -- Phase A: Up-front sandboxed fetch of every planned AUR pkgbase
+  -- Up-front sandboxed fetch of every planned AUR pkgbase
   forM_ aurOrder $ \pkg -> do
     let base = aurPkgBase pkg
     TIO.putStrLn ("==> Fetching AUR repo: " <> base <> " (" <> aurVersion pkg <> ")")
     rc <- runStage (stageFetch cfg base)
     when (rc /= 0) (exitInt rc)
 
-  -- Phase B: Up-front native unified batch review (Checkpoint 1)
+  -- Up-front native unified batch review (Checkpoint 1)
   let pkgPairs = [(aurPkgBase p, pkgCacheDir cfg (aurPkgBase p)) | p <- aurOrder]
   _ <- runNativeBatchReview cfg Nothing pkgPairs
 
-  -- Phase C: Install official repo dependencies once (before AUR builds)
+  -- Install official repo dependencies once (before AUR builds)
   when (doInstall && not (null (bpRepoDeps plan))) $ do
     TIO.putStrLn ("==> Installing official repo dependencies: " <> T.unwords (bpRepoDeps plan))
     rc <- runStage (pacmanInstallRepoProg cfg (bpRepoDeps plan))
     when (rc /= 0) (exitInt rc)
 
-  -- Phase D: Sequential topological build -> Checkpoint 2 receipt [-> pre-install gate -> install]
+  -- Sequential topological build -> Checkpoint 2 receipt [-> pre-install gate -> install]
   hostGnupg <- resolveHostGnupgDir
   withSudoKeepalive cfg doInstall $
     forM_ aurOrder $ \pkg -> do
@@ -849,6 +867,79 @@ tangledTrackingModeFor (Just r) repo
   | T.length r >= 40 && T.all (\c -> c `elem` ("0123456789abcdefABCDEF" :: String)) r = TrackCommit
   | otherwise = TrackBranch
 
+resolveGithubTarget :: CommonFlags -> Text -> IO GithubResolvedRepo
+resolveGithubTarget fl target = do
+  parsed <- either (dieCode 2) pure (parseTargetRef target)
+  case parsed of
+    RefGithub owner repo inlineDir inlineRef -> do
+      dir  <- either (dieCode 2) pure (mergePkgDirOverride inlineDir (cfDir fl))
+      mRef <- either (dieCode 2) pure (mergeGitRefOverride inlineRef (cfGitRef fl))
+      githubResolve owner repo dir mRef >>= either die pure
+    _ -> dieCode 2 ("expected a GitHub reference (github/<owner>/<repo>, gh:<owner>/<repo>, or https://github.com/...), got: " <> target)
+
+githubTrackingModeFor :: Maybe Text -> GithubResolvedRepo -> TrackingMode
+githubTrackingModeFor Nothing _ = TrackDefaultBranch
+githubTrackingModeFor (Just r) repo
+  | r == ghrDefaultBranch repo = TrackDefaultBranch
+  | T.length r >= 40 && T.all (\c -> c `elem` ("0123456789abcdefABCDEF" :: String)) r = TrackCommit
+  | otherwise = TrackBranch
+
+printGithubInfo :: GithubRemoteRecipe -> IO ()
+printGithubInfo rec = do
+  let r = ghmResolved rec
+  TIO.putStrLn ("Source      : github")
+  TIO.putStrLn ("Repo        : " <> ghrOwner r <> "/" <> ghrRepo r <> " (repo_id=" <> ghrRepoId r <> ", owner_id=" <> ghrOwnerId r <> ")")
+  when (not (T.null (ghrPkgDir r))) $
+    TIO.putStrLn ("Pkg Dir     : " <> ghrPkgDir r)
+  TIO.putStrLn ("Ref/Commit  : " <> ghrResolvedRef r <> " @ " <> T.take 12 (ghrCommitOid r))
+  TIO.putStrLn ("Stars       : " <> T.pack (show (ghrStars r)))
+  TIO.putStrLn ("Recipe      : " <> ghmKind rec)
+  TIO.putStrLn ("PackageBase : " <> ghmPkgBase rec)
+  TIO.putStrLn ("Packages    : " <> T.unwords (ghmPkgNames rec))
+  TIO.putStrLn ("Version     : " <> ghmVersion rec)
+  TIO.putStrLn ("Description : " <> ghmDesc rec)
+  TIO.putStrLn ("URL         : " <> fromMaybe (ghrHtmlUrl r) (ghmUrl rec))
+  TIO.putStrLn ("Depends     : " <> T.unwords (map renderDepSpec (ghmDepends rec)))
+  TIO.putStrLn ("MakeDepends : " <> T.unwords (map renderDepSpec (ghmMakeDepends rec)))
+  when (not (null (ghmProvides rec))) $
+    TIO.putStrLn ("Provides    : " <> T.unwords (ghmProvides rec))
+  when (not (null (ghmConflicts rec))) $
+    TIO.putStrLn ("Conflicts   : " <> T.unwords (ghmConflicts rec))
+  when (not (null (ghmOptDepends rec))) $
+    TIO.putStrLn ("OptDepends  : " <> T.intercalate "; " (ghmOptDepends rec))
+  when (maybe False (const True) (ghmFeedbackUri rec)) $
+    TIO.putStrLn ("Feedback    : " <> fromMaybe "" (ghmFeedbackUri rec))
+  forM_ (ghmParityWarnings rec) $ \w ->
+    TIO.putStrLn ("Warning     : " <> w)
+  TIO.putStrLn ""
+
+printAurRemoteInfo :: AurRemoteRecipe -> IO ()
+printAurRemoteInfo rec = do
+  TIO.putStrLn ("Source      : aur")
+  TIO.putStrLn ("Recipe      : " <> armKind rec)
+  TIO.putStrLn ("PackageBase : " <> armPkgBase rec)
+  TIO.putStrLn ("Packages    : " <> T.unwords (armPkgNames rec))
+  TIO.putStrLn ("Version     : " <> armVersion rec)
+  TIO.putStrLn ("Description : " <> armDesc rec)
+  when (maybe False (const True) (armMaintainer rec)) $
+    TIO.putStrLn ("Maintainer  : " <> fromMaybe "(orphan)" (armMaintainer rec))
+  when (maybe False (const True) (armVotes rec)) $
+    TIO.putStrLn ("Votes       : " <> T.pack (show (fromMaybe 0 (armVotes rec))))
+  TIO.putStrLn ("URL         : " <> fromMaybe "(none)" (armUrl rec))
+  TIO.putStrLn ("Depends     : " <> T.unwords (map renderDepSpec (armDepends rec)))
+  TIO.putStrLn ("MakeDepends : " <> T.unwords (map renderDepSpec (armMakeDepends rec)))
+  when (not (null (armProvides rec))) $
+    TIO.putStrLn ("Provides    : " <> T.unwords (armProvides rec))
+  when (not (null (armConflicts rec))) $
+    TIO.putStrLn ("Conflicts   : " <> T.unwords (armConflicts rec))
+  when (not (null (armOptDepends rec))) $
+    TIO.putStrLn ("OptDepends  : " <> T.intercalate "; " (armOptDepends rec))
+  when (maybe False (const True) (armFeedbackUri rec)) $
+    TIO.putStrLn ("Feedback    : " <> fromMaybe "" (armFeedbackUri rec))
+  forM_ (armParityWarnings rec) $ \w ->
+    TIO.putStrLn ("Warning     : " <> w)
+  TIO.putStrLn ""
+
 printTangledInfo :: TangledRemoteRecipe -> IO ()
 printTangledInfo rec = do
   let r = trmResolved rec
@@ -931,25 +1022,50 @@ runSearchAction cfg0 scope mCol includeRepo qs = do
             TIO.hPutStrLn stderr "warning: Tangled search coverage was capped (hit page budget); refine query for complete results."
           CovErrorPartial ->
             TIO.hPutStrLn stderr "warning: Tangled search returned partial results due to an upstream error."
+  when ("github" `elem` srcs) $ do
+    eGh <- githubSearch q
+    case eGh of
+      Left err | scope /= ScopeGithubOnly ->
+        TIO.hPutStrLn stderr ("note: GitHub search skipped (" <> err <> ")")
+      Left err -> die err
+      Right (hits, usedCode) -> do
+        forM_ hits $ \h -> do
+          let dirPart = if T.null (gshPkgDir h) then "" else "//" <> gshPkgDir h
+              recipes = T.intercalate "+" (gshRecipeFiles h)
+          TIO.putStrLn $
+            "github/" <> gshOwner h <> "/" <> gshRepo h <> dirPart
+              <> " [" <> recipes <> "] (+" <> T.pack (show (gshStars h)) <> ")"
+          when (maybe False (not . T.null) (gshDescription h)) $
+            TIO.putStrLn ("    " <> fromMaybe "" (gshDescription h))
+        when (not usedCode) $
+          TIO.hPutStrLn stderr "note: GitHub search ran anonymously against repositories (set GH_TOKEN or run `gh auth login` for KBUILD.kl/.SRCINFO code search)."
 
 runInfoAction :: MaurConfig -> SourceScope -> Maybe ColorMode -> Bool -> [Text] -> IO ()
 runInfoAction cfg0 scope mCol includeRepo rawNames = do
   let cfg      = cfg0 { cfgColor = fromMaybe (cfgColor cfg0) mCol }
       srcs     = effectiveSources scope cfg
   bindings <- either (const emptyBindingsStore) id <$> readBindings cfg
-  (tangledRefs, nonTangled) <- foldMPart rawNames
+  let (tangledRefs, rest1) = partition isTangledSyntax rawNames
+      (githubRefs, nonForge) = partition isGithubSyntax rest1
   when (not (null tangledRefs)) $
     forM_ tangledRefs $ \tref -> do
       repo <- resolveTangledTarget cfg defaultCommonFlags tref
       rec  <- fetchTangledRemoteRecipe cfg repo >>= either die pure
       printTangledInfo rec
-  let (explAur, bareNames) = partition ("aur/" `T.isPrefixOf`) nonTangled
+  when (not (null githubRefs)) $
+    forM_ githubRefs $ \gref -> do
+      repo <- resolveGithubTarget defaultCommonFlags gref
+      rec  <- fetchGithubRemoteRecipe cfg repo >>= either die pure
+      printGithubInfo rec
+  let (explAur, bareNames) = partition ("aur/" `T.isPrefixOf`) nonForge
       aurExplicitNames = map (T.drop 4) explAur
-      -- Check if bare names are bound to Tangled in bindings.json
-      (boundTangled, remainingBare) =
+      -- Check if bare names are bound to Tangled or GitHub in bindings.json
+      (boundTangled, bareAfterT) =
         if "tangled" `elem` srcs
           then partition (\nm -> maybe False (\b -> pbSourceKind b == "tangled") (Map.lookup nm (bsPackages bindings))) bareNames
           else ([], bareNames)
+      (boundGithub, remainingBare) =
+        partition (\nm -> maybe False (\b -> pbSourceKind b == "github") (Map.lookup nm (bsPackages bindings))) bareAfterT
   forM_ boundTangled $ \nm ->
     case Map.lookup nm (bsPackages bindings) of
       Just b | Just rdid <- pbRepoDid b -> do
@@ -957,6 +1073,13 @@ runInfoAction cfg0 scope mCol includeRepo rawNames = do
         repo <- tangledResolve cfg rdid dirArg (pbTrackedRef b) >>= either dieTangled pure
         rec  <- fetchTangledRemoteRecipe cfg repo >>= either die pure
         printTangledInfo rec
+      _ -> pure ()
+  forM_ boundGithub $ \nm ->
+    case Map.lookup nm (bsPackages bindings) of
+      Just b | Just o <- pbOwnerHandle b, Just r <- pbSlug b -> do
+        repo <- githubResolve o r (pbPkgDir b) (pbTrackedRef b) >>= either die pure
+        rec  <- fetchGithubRemoteRecipe cfg repo >>= either die pure
+        printGithubInfo rec
       _ -> pure ()
   (repoNames, aurBare) <- if includeRepo
     then do
@@ -969,7 +1092,7 @@ runInfoAction cfg0 scope mCol includeRepo rawNames = do
   let allAur = aurExplicitNames ++ (if "aur" `elem` srcs then aurBare else [])
   when (not (null allAur)) $ do
     pkgs <- aurInfo cfg allAur >>= either die pure
-    when (null pkgs && null repoNames && null tangledRefs && null boundTangled) (die "no matching packages found")
+    when (null pkgs && null repoNames && null tangledRefs && null githubRefs && null boundTangled && null boundGithub) (die "no matching packages found")
     forM_ pkgs $ \p -> do
       TIO.putStrLn ("Name        : " <> aurName p)
       TIO.putStrLn ("PackageBase : " <> aurPkgBase p)
@@ -980,13 +1103,6 @@ runInfoAction cfg0 scope mCol includeRepo rawNames = do
       TIO.putStrLn ("Depends     : " <> T.unwords (map renderDepSpec (aurDepends p)))
       TIO.putStrLn ("MakeDepends : " <> T.unwords (map renderDepSpec (aurMakeDepends p)))
       TIO.putStrLn ""
-  where
-    foldMPart [] = pure ([], [])
-    foldMPart (x : xs) = do
-      (ts, os) <- foldMPart xs
-      case parseTargetRef x of
-        Right r | isTangledTargetRef r -> pure (x : ts, os)
-        _                              -> pure (ts, x : os)
 
 runGetAction :: MaurConfig -> CommonFlags -> Text -> Maybe FilePath -> IO ()
 runGetAction cfg0 fl rawRef mDest = do
@@ -995,6 +1111,18 @@ runGetAction cfg0 fl rawRef mDest = do
   case parsed of
     RefAur nm -> cloneAur nm
     RefBare nm -> cloneAur nm
+    RefGithub {} -> do
+      repo <- resolveGithubTarget fl rawRef
+      let dest = fromMaybe (T.unpack (ghrRepo repo)) mDest
+      TIO.putStrLn ("==> Cloning GitHub repo " <> ghrOwner repo <> "/" <> ghrRepo repo <> " (repo_id=" <> ghrRepoId repo <> ") -> " <> T.pack dest)
+      (ec, _, err) <- readProcessWithExitCode "git" ["clone", T.unpack (ghrGitUrl repo), dest] ""
+      when (ec /= ExitSuccess) (die ("git clone failed: " <> T.strip (T.pack err)))
+      (ecCo, _, errCo) <- readProcessWithExitCode "git" ["-C", dest, "checkout", "--quiet", T.unpack (ghrCommitOid repo)] ""
+      when (ecCo /= ExitSuccess) (TIO.hPutStrLn stderr ("maur: warning: could not checkout " <> ghrCommitOid repo <> ": " <> T.strip (T.pack errCo)))
+      TIO.putStrLn ("  -> Provenance: repo_id=" <> ghrRepoId repo <> " owner_id=" <> ghrOwnerId repo
+        <> " (" <> ghrOwner repo <> "/" <> ghrRepo repo
+        <> (if T.null (ghrPkgDir repo) then "" else "//" <> ghrPkgDir repo)
+        <> " @ " <> T.take 12 (ghrCommitOid repo) <> ")")
     _ | isTangledTargetRef parsed -> do
       repo <- resolveTangledTarget cfg fl rawRef
       let dest = fromMaybe (T.unpack (trrSlug repo)) mDest
@@ -1076,6 +1204,12 @@ runSourcesAction cfg op = do
                     <> "/" <> fromMaybe "?" (pbSlug b)
                     <> (if T.null (pbPkgDir b) then "" else "//" <> pbPkgDir b)
                     <> " (" <> fromMaybe "?" (pbRepoDid b) <> ")"
+                "github" ->
+                  "github:" <> fromMaybe "?" (pbOwnerHandle b)
+                    <> "/" <> fromMaybe "?" (pbSlug b)
+                    <> (if T.null (pbPkgDir b) then "" else "//" <> pbPkgDir b)
+                    <> " (repo_id=" <> fromMaybe "?" (pbGithubRepoId b)
+                    <> ", owner_id=" <> fromMaybe "?" (pbGithubOwnerId b) <> ")"
                 _ -> "aur/" <> pbPkgBase b
               stLabel = case st of
                 BindOk                  -> "ok"
@@ -1114,6 +1248,29 @@ runSourcesAction cfg op = do
                   TIO.putStrLn $
                     nm <> ": claim=" <> renderProvenance (trrProvenance repo)
                       <> " " <> upNote <> stNote <> driftNote
+            ("github", _) | Just o <- pbOwnerHandle b, Just r <- pbSlug b -> do
+              eRes <- githubResolve o r (pbPkgDir b) (pbTrackedRef b)
+              case eRes of
+                Left err ->
+                  TIO.putStrLn (nm <> ": ERROR (" <> err <> ")")
+                Right repo -> do
+                  let drifts =
+                        [ "repo_id changed (" <> prevId <> " -> " <> ghrRepoId repo <> ")" | Just prevId <- [pbGithubRepoId b], prevId /= ghrRepoId repo ]
+                        ++ [ "owner_id changed (" <> prevO <> " -> " <> ghrOwnerId repo <> ")" | Just prevO <- [pbGithubOwnerId b], prevO /= ghrOwnerId repo ]
+                        ++ [ "owner renamed (" <> o <> " -> " <> T.toLower (ghrOwner repo) <> ")" | o /= T.toLower (ghrOwner repo) ]
+                        ++ [ "repo renamed (" <> r <> " -> " <> T.toLower (ghrRepo repo) <> ")" | r /= T.toLower (ghrRepo repo) ]
+                      upNote = case pbInstalledCommit b of
+                        Just oldC | oldC /= ghrCommitOid repo -> "update:" <> T.take 12 oldC <> "->" <> T.take 12 (ghrCommitOid repo)
+                        _ -> "commit-ok"
+                      stNote = case st of
+                        BindOk -> ""
+                        BindLocallyModified v -> " [locally_modified:" <> v <> "]"
+                        BindExternallyRemoved -> " [externally_removed]"
+                      driftNote = if null drifts then "" else " [DRIFT: " <> T.intercalate ", " drifts <> "]"
+                  TIO.putStrLn $
+                    nm <> ": github/" <> ghrOwner repo <> "/" <> ghrRepo repo
+                      <> " repo_id=" <> ghrRepoId repo <> " owner_id=" <> ghrOwnerId repo
+                      <> " " <> upNote <> stNote <> driftNote
             _ ->
               TIO.putStrLn (nm <> ": aur/" <> pbPkgBase b <> " (ok)")
     SourcesPrune -> do
@@ -1138,6 +1295,17 @@ metaToProvenance op meta = case pmSource meta of
     , rpOwnerHandle     = pmOwnerHandle meta
     , rpSlug            = pmSlug meta
     , rpProvenanceClaim = renderProvenance <$> pmProvenance meta
+    , rpOperation       = op
+    }
+  GithubSource _ _ pdir -> ReviewProvenance
+    { rpSourceKind      = "github"
+    , rpRepoDid         = ("github:repo:" <>) <$> pmGithubRepoId meta
+    , rpPkgDir          = if T.null pdir then Nothing else Just pdir
+    , rpKnotHost        = Just "github.com"
+    , rpOwnerDid        = ("github:owner:" <>) <$> pmGithubOwnerId meta
+    , rpOwnerHandle     = pmOwnerHandle meta
+    , rpSlug            = pmSlug meta
+    , rpProvenanceClaim = Just "verified"
     , rpOperation       = op
     }
 
@@ -1294,17 +1462,29 @@ resolveUnifiedDepEnv cfg scope initialMetas installed repoSet bindings =
     goOne srcs acc (nm : rest) = do
       -- Priority 3: existing bindings.json or explicit config.kl providers
       case Map.lookup nm (cfgProviders cfg) of
-        Just qualRef -> do
-          repo <- resolveTangledTarget cfg defaultCommonFlags qualRef
-          rec  <- fetchTangledRemoteRecipe cfg repo >>= either die pure
-          let pm = tangledRecipeToMeta rec (tangledTrackingModeFor Nothing repo) nm
-          goOne srcs (pm : acc) rest
+        Just qualRef ->
+          if isGithubSyntax qualRef
+            then do
+              repo <- resolveGithubTarget defaultCommonFlags qualRef
+              rec  <- fetchGithubRemoteRecipe cfg repo >>= either die pure
+              let pm = githubRecipeToMeta rec (githubTrackingModeFor Nothing repo) nm
+              goOne srcs (pm : acc) rest
+            else do
+              repo <- resolveTangledTarget cfg defaultCommonFlags qualRef
+              rec  <- fetchTangledRemoteRecipe cfg repo >>= either die pure
+              let pm = tangledRecipeToMeta rec (tangledTrackingModeFor Nothing repo) nm
+              goOne srcs (pm : acc) rest
         Nothing -> case Map.lookup nm (bsPackages bindings) of
           Just b | pbSourceKind b == "tangled", Just rdid <- pbRepoDid b -> do
             let dirArg = if T.null (pbPkgDir b) then Nothing else Just (pbPkgDir b)
             repo <- tangledResolve cfg rdid dirArg (pbTrackedRef b) >>= either dieTangled pure
             rec  <- fetchTangledRemoteRecipe cfg repo >>= either die pure
             let pm = tangledRecipeToMeta rec (pbTrackingMode b) nm
+            goOne srcs (pm : acc) rest
+          Just b | pbSourceKind b == "github", Just o <- pbOwnerHandle b, Just r <- pbSlug b -> do
+            repo <- githubResolve o r (pbPkgDir b) (pbTrackedRef b) >>= either die pure
+            rec  <- fetchGithubRemoteRecipe cfg repo >>= either die pure
+            let pm = githubRecipeToMeta rec (pbTrackingMode b) nm
             goOne srcs (pm : acc) rest
           _ -> do
             -- Priority 4: classic AUR (if enabled)
@@ -1360,8 +1540,8 @@ executeUnifiedPlan cfg plan keepExplicit vcsMap doInstall bindings opOverrides =
 
   let effOps = Map.union switches opOverrides
 
-  -- Phase A: Up-front sandboxed fetch of every planned AUR / Tangled source
-  -- Deduplicate by shared Tangled repo_did so a monorepo is cloned/fetched only once!
+  -- Up-front sandboxed fetch of every planned AUR / Tangled / GitHub source
+  -- Deduplicate by shared repo identity so a monorepo is cloned/fetched only once!
   let fetchItems = nubByRepo order
   forM_ fetchItems $ \meta -> do
     let src = pmSource meta
@@ -1370,17 +1550,20 @@ executeUnifiedPlan cfg plan keepExplicit vcsMap doInstall bindings opOverrides =
       (TangledSource _ _, True, Just kh) -> do
         tok <- tangledFetchToken cfg kh >>= either dieTangled pure
         pure (Just tok)
+      (GithubSource _ _ _, True, _) ->
+        githubFetchToken
       _ -> pure Nothing
     rc <- runStage (stageFetchSource cfg src (pmGitUrl meta) (pmGitRef meta) (pmCommitOid meta) mTok)
     when (rc /= 0) (exitInt rc)
 
-  -- Phase B: Up-front monorepo-safe Checkpoint 1 batch review
+  -- Up-front monorepo-safe Checkpoint 1 batch review
   let reviewTargets =
         [ let src = pmSource meta
               sKey = sourceKey src
               (cloneDir, pkgDir) = case src of
                 AurSource base       -> (pkgCacheDir cfg base, "")
                 TangledSource did d  -> (tangledCloneDir (cfgCacheDir cfg) did, d)
+                GithubSource o r d   -> (githubCloneDir (cfgCacheDir cfg) o r, d)
                 LocalSource p        -> (p, "")
               op = Map.findWithDefault "install" src effOps
           in ReviewTarget sKey cloneDir pkgDir (metaToProvenance op meta)
@@ -1388,7 +1571,7 @@ executeUnifiedPlan cfg plan keepExplicit vcsMap doInstall bindings opOverrides =
         ]
   (_, approvedHeads) <- runNativeBatchReviewTargets cfg Nothing reviewTargets
 
-  -- Phase B2: Zero-TOCTOU worktree materialization for Tangled sources
+  -- Zero-TOCTOU worktree materialization for Tangled and GitHub sources
   forM_ order $ \meta ->
     case pmSource meta of
       src@(TangledSource repoDid pkgDir) -> do
@@ -1397,15 +1580,21 @@ executeUnifiedPlan cfg plan keepExplicit vcsMap doInstall bindings opOverrides =
             workDir  = sourceWorkDir (cfgCacheDir cfg) src
             headSha  = fromMaybe (fromMaybe "" (pmCommitOid meta)) (Map.lookup sKey approvedHeads)
         materializeWorktree cloneDir pkgDir headSha workDir >>= either die pure
+      src@(GithubSource o r pkgDir) -> do
+        let sKey     = sourceKey src
+            cloneDir = githubCloneDir (cfgCacheDir cfg) o r
+            workDir  = sourceWorkDir (cfgCacheDir cfg) src
+            headSha  = fromMaybe (fromMaybe "" (pmCommitOid meta)) (Map.lookup sKey approvedHeads)
+        materializeWorktree cloneDir pkgDir headSha workDir >>= either die pure
       _ -> pure ()
 
-  -- Phase C: Install official repo dependencies once
+  -- Install official repo dependencies once
   when (doInstall && not (null (ubpRepoDeps plan))) $ do
     TIO.putStrLn ("==> Installing official repo dependencies: " <> T.unwords (ubpRepoDeps plan))
     rc <- runStage (pacmanInstallRepoProg cfg (ubpRepoDeps plan))
     when (rc /= 0) (exitInt rc)
 
-  -- Phase D: Sequential topological build -> Checkpoint 2 receipt -> install -> bindings.json
+  -- Sequential topological build -> Checkpoint 2 receipt -> install -> bindings.json
   hostGnupg <- resolveHostGnupgDir
   withSudoKeepalive cfg doInstall $
     forM_ order $ \meta -> do
@@ -1451,7 +1640,7 @@ executeUnifiedPlan cfg plan keepExplicit vcsMap doInstall bindings opOverrides =
           when (doInstall && doRunInst) $ do
             rcInst <- runStage (stageInstallFiles finalCfg sKey workDir pkgFiles asDeps)
             when (rcInst /= 0) (exitInt rcInst)
-            -- Phase E: Persist Tangled provenance in bindings.json ONLY AFTER pacman -U exits 0!
+            -- Persist Tangled/GitHub provenance in bindings.json ONLY AFTER pacman -U exits 0!
             case src of
               TangledSource repoDid pkgDir -> do
                 installedNow <- either (const Map.empty) id <$> queryInstalled finalCfg
@@ -1463,12 +1652,42 @@ executeUnifiedPlan cfg plan keepExplicit vcsMap doInstall bindings opOverrides =
                             { pbSourceKind      = "tangled"
                             , pbSourceKey       = sKey
                             , pbRepoDid         = Just repoDid
+                            , pbGithubRepoId    = Nothing
+                            , pbGithubOwnerId   = Nothing
                             , pbPkgDir          = pkgDir
                             , pbPkgBase         = pmPkgBase meta
                             , pbKnotHost        = pmKnotHost meta
                             , pbOwnerDid        = pmOwnerDid meta
                             , pbOwnerHandle     = pmOwnerHandle meta
                             , pbSlug            = pmSlug meta
+                            , pbTrackingMode    = pmTrackingMode meta
+                            , pbTrackedRef      = pmGitRef meta
+                            , pbInstalledCommit = case approvedSha of Just s -> Just s; Nothing -> pmCommitOid meta
+                            , pbInstalledVer    = fromMaybe (pmVersion meta) (Map.lookup nm installedNow)
+                            , pbSplitSiblings   = siblings
+                            }
+                        )
+                      | nm <- siblings
+                      ]
+                upsertBindings finalCfg entries >>= either (\e -> TIO.hPutStrLn stderr ("maur: warning: failed updating bindings.json: " <> e)) (\_ -> pure ())
+              GithubSource o r pkgDir -> do
+                installedNow <- either (const Map.empty) id <$> queryInstalled finalCfg
+                let approvedSha = Map.lookup sKey approvedHeads
+                    siblings = nub (Set.toList wanted)
+                    entries =
+                      [ ( nm
+                        , PkgBinding
+                            { pbSourceKind      = "github"
+                            , pbSourceKey       = sKey
+                            , pbRepoDid         = Nothing
+                            , pbGithubRepoId    = pmGithubRepoId meta
+                            , pbGithubOwnerId   = pmGithubOwnerId meta
+                            , pbPkgDir          = pkgDir
+                            , pbPkgBase         = pmPkgBase meta
+                            , pbKnotHost        = Just "github.com"
+                            , pbOwnerDid        = pmOwnerDid meta
+                            , pbOwnerHandle     = Just o
+                            , pbSlug            = Just r
                             , pbTrackingMode    = pmTrackingMode meta
                             , pbTrackedRef      = pmGitRef meta
                             , pbInstalledCommit = case approvedSha of Just s -> Just s; Nothing -> pmCommitOid meta
@@ -1490,8 +1709,11 @@ executeUnifiedPlan cfg plan keepExplicit vcsMap doInstall bindings opOverrides =
         go _ acc [] = reverse acc
         go seen acc (m : ms) = case pmSource m of
           TangledSource did _
-            | Set.member did seen -> go seen acc ms
-            | otherwise           -> go (Set.insert did seen) (m : acc) ms
+            | Set.member ("t:" <> did) seen -> go seen acc ms
+            | otherwise                     -> go (Set.insert ("t:" <> did) seen) (m : acc) ms
+          GithubSource o r _
+            | Set.member ("g:" <> o <> "/" <> r) seen -> go seen acc ms
+            | otherwise                               -> go (Set.insert ("g:" <> o <> "/" <> r) seen) (m : acc) ms
           _ -> go seen (m : acc) ms
 
 -- | Detect updates for installed bound Tangled packages from bindings.json.
@@ -1544,6 +1766,58 @@ detectTangledUpdates cfg installedMap store = do
                         lbl = trmVersion rec <> " @" <> maybe "?" (T.take 8) (trrCommitOid repo)
                     in pure [(nm, b, pm, lbl)]
               else pure []
+
+-- | Detect updates (and immutable @repo_id@/@owner_id@ provenance drift) for
+-- installed bound GitHub packages from @bindings.json@.
+detectGithubUpdates
+  :: MaurConfig
+  -> Map Text Text        -- ^ pacman -Q installed packages
+  -> BindingsStore
+  -> IO [(Text, PkgBinding, PkgMeta, Text, Bool)]  -- ^ (pkgName, binding, resolvedMeta, targetLabel, provDrifted?)
+detectGithubUpdates cfg installedMap store = do
+  let active =
+        [ (nm, b, st)
+        | (nm, b, st) <- reconcileBindings installedMap store
+        , pbSourceKind b == "github"
+        , st /= BindExternallyRemoved
+        ]
+  fmap concat $ forM active $ \(nm, b, st) ->
+    case (pbOwnerHandle b, pbSlug b) of
+      (Just o, Just r) -> do
+        when (st /= BindOk) $ case st of
+          BindLocallyModified v ->
+            TIO.hPutStrLn stderr ("maur: warning: " <> nm <> " was locally modified (pacman=" <> v <> ", bound=" <> pbInstalledVer b <> ")")
+          _ -> pure ()
+        eRes <- githubResolve o r (pbPkgDir b) (pbTrackedRef b)
+        case eRes of
+          Left err -> do
+            TIO.hPutStrLn stderr ("maur: warning: GitHub update check failed for " <> nm <> ": " <> err)
+            pure []
+          Right repo -> do
+            let repoIdChanged  = maybe False (/= ghrRepoId repo) (pbGithubRepoId b)
+                ownerIdChanged = maybe False (/= ghrOwnerId repo) (pbGithubOwnerId b)
+                drifted        = repoIdChanged || ownerIdChanged
+            when repoIdChanged $
+              TIO.hPutStrLn stderr ("maur: WARNING: GitHub repo_id changed for " <> nm <> " (" <> fromMaybe "?" (pbGithubRepoId b) <> " -> " <> ghrRepoId repo <> ")")
+            when ownerIdChanged $
+              TIO.hPutStrLn stderr ("maur: WARNING: GitHub owner_id changed for " <> nm <> " (" <> fromMaybe "?" (pbGithubOwnerId b) <> " -> " <> ghrOwnerId repo <> ")")
+            let commitChanged = case pbInstalledCommit b of
+                  Just oldC -> oldC /= ghrCommitOid repo
+                  Nothing   -> True
+            if commitChanged || drifted
+              then do
+                eRec <- fetchGithubRemoteRecipe cfg repo
+                case eRec of
+                  Left err -> do
+                    TIO.hPutStrLn stderr ("maur: warning: could not inspect GitHub recipe for " <> nm <> ": " <> err)
+                    pure []
+                  Right rec ->
+                    let pm  = githubRecipeToMeta rec (pbTrackingMode b) nm
+                        lbl = ghmVersion rec <> " @" <> T.take 8 (ghrCommitOid repo)
+                                <> (if drifted then " [PROVENANCE DRIFT]" else "")
+                    in pure [(nm, b, pm, lbl, drifted)]
+              else pure []
+      _ -> pure []
 
 -- ---------------------------------------------------------------------------
 -- Upgrade workflow (`maur`, `maur upgrade`, `maur -Syu`, `maur -Syyu`, `maur -Sua`)
@@ -1612,14 +1886,23 @@ runUpgrade cfg0 uo = do
   bindings     <- either (const emptyBindingsStore) id <$> readBindings cfg
   installedMap <- queryInstalled cfg >>= either die pure
   foreignPkgs  <- queryForeign cfg >>= either die pure
-  let boundTangledNames = Set.fromList [nm | (nm, b) <- Map.toList (bsPackages bindings), pbSourceKind b == "tangled"]
-      aurForeignPkgs    = filter (\ip -> not (Set.member (ipName ip) boundTangledNames)) foreignPkgs
+  let boundNonAurNames = Set.fromList [nm | (nm, b) <- Map.toList (bsPackages bindings), pbSourceKind b `elem` ["tangled", "github"]]
+      boundTangledNames = Set.fromList [nm | (nm, b) <- Map.toList (bsPackages bindings), pbSourceKind b == "tangled"]
+      boundGithubNames  = Set.fromList [nm | (nm, b) <- Map.toList (bsPackages bindings), pbSourceKind b == "github"]
+      aurForeignPkgs    = filter (\ip -> not (Set.member (ipName ip) boundNonAurNames)) foreignPkgs
 
   -- Check bound Tangled packages
   tangledUpdates <- if "tangled" `elem` srcs
     then do
       when (not (Set.null boundTangledNames)) $ TIO.putStrLn ":: Checking bound Tangled packages for updates..."
       detectTangledUpdates cfg installedMap bindings
+    else pure []
+
+  -- Check bound GitHub packages (always checked on default scope when bound, or under --github)
+  githubUpdates <- if "github" `elem` srcs || (scope == ScopeDefault && not (Set.null boundGithubNames))
+    then do
+      when (not (Set.null boundGithubNames)) $ TIO.putStrLn ":: Checking bound GitHub packages for updates..."
+      detectGithubUpdates cfg installedMap bindings
     else pure []
 
   -- Check classic AUR foreign packages
@@ -1634,9 +1917,9 @@ runUpgrade cfg0 uo = do
   when (not (null dropped)) $
     TIO.putStrLn ("-> Missing from AUR (local/dropped): " <> T.unwords dropped)
 
-  if null outdated && null tangledUpdates
-    then TIO.putStrLn ":: All AUR / Tangled packages are up to date."
-    else if null tangledUpdates
+  if null outdated && null tangledUpdates && null githubUpdates
+    then TIO.putStrLn ":: All AUR / Tangled / GitHub packages are up to date."
+    else if null tangledUpdates && null githubUpdates
       then do
         repoSet <- queryRepoNames cfg >>= either die pure
         let installedSet = Map.keysSet installedMap
@@ -1669,15 +1952,17 @@ runUpgrade cfg0 uo = do
               then executeAurPlan cfg plan installedSet vcsMap True
               else TIO.putStrLn ":: Upgrade cancelled."
       else do
-        -- Unified AUR + Tangled upgrade!
+        -- Unified AUR + Tangled + GitHub upgrade
         repoSet <- queryRepoNames cfg >>= either die pure
         let installedSet = Map.keysSet installedMap
         aurMetas <- if null outdated
           then pure []
           else map (aurPkgToMeta cfg) <$> (aurInfo cfg (nub (map oeName outdated)) >>= either die pure)
         let tMetas = map (\(_, _, pm, _) -> pm) tangledUpdates
-            initMetas = tMetas ++ aurMetas
+            gMetas = map (\(_, _, pm, _, _) -> pm) githubUpdates
+            initMetas = tMetas ++ gMetas ++ aurMetas
             initTargets = map (Left . pmSource) initMetas
+            driftOps = Map.fromList [(pmSource pm, "provenance_drift") | (_, _, pm, _, True) <- githubUpdates]
         uEnv <- resolveUnifiedDepEnv cfg scope initMetas installedSet repoSet bindings >>= either die pure
         uPlan <- case planUnifiedBuildOrder (cfgRunCheck cfg) initTargets uEnv of
           Left (DepCycle cs)   -> die ("dependency cycle: " <> T.intercalate " -> " cs)
@@ -1694,7 +1979,8 @@ runUpgrade cfg0 uo = do
           else do
             proceed <- if cfgNoConfirm cfg then pure True else promptProceed "Proceed with upgrade?"
             if proceed
-              then executeUnifiedPlan cfg uPlan installedSet vcsMap True bindings (Map.fromList [(pmSource pm, "upgrade") | pm <- ubpOrder uPlan])
+              then executeUnifiedPlan cfg uPlan installedSet vcsMap True bindings
+                     (Map.union driftOps (Map.fromList [(pmSource pm, "upgrade") | pm <- ubpOrder uPlan]))
               else TIO.putStrLn ":: Upgrade cancelled."
 
 -- ---------------------------------------------------------------------------
@@ -1850,6 +2136,13 @@ main = do
             forM_ pWarns (\w -> TIO.putStrLn ("Warning     : " <> w))
       case parsed of
         RefLocalDir dir -> printLocalInspect dir
+        RefAur nm -> do
+          rec <- fetchAurRemoteRecipe cfg0 nm >>= either die pure
+          printAurRemoteInfo rec
+        RefGithub {} -> do
+          repo <- resolveGithubTarget defaultCommonFlags (T.pack target)
+          rec  <- fetchGithubRemoteRecipe cfg0 repo >>= either die pure
+          printGithubInfo rec
         _ | isTangledTargetRef parsed -> do
           repo <- resolveTangledTarget cfg0 defaultCommonFlags (T.pack target)
           rec  <- fetchTangledRemoteRecipe cfg0 repo >>= either die pure
@@ -1914,6 +2207,23 @@ main = do
           let pkgCfg = withAutoOptPaths optPaths pkgCfg0
           compiled <- compileBuildPlan pkgCfg base canon (Just recipe) False (cfInstall fl)
           TIO.putStr (cbpPlanKl compiled)
+        RefGithub {} -> do
+          ensureWorkDirs cfg
+          repo <- resolveGithubTarget fl target
+          let src      = GithubSource (T.toLower (ghrOwner repo)) (T.toLower (ghrRepo repo)) (ghrPkgDir repo)
+              sKey     = sourceKey src
+              cloneDir = githubCloneDir (cfgCacheDir cfg) (ghrOwner repo) (ghrRepo repo)
+              workDir  = sourceWorkDir (cfgCacheDir cfg) src
+          mTok <- if ghrPrivate repo then githubFetchToken else pure Nothing
+          rcFetch <- runStage (stageFetchSource cfg src (ghrGitUrl repo) (Just (ghrResolvedRef repo)) (Just (ghrCommitOid repo)) mTok)
+          when (rcFetch /= 0) (exitInt rcFetch)
+          materializeWorktree cloneDir (ghrPkgDir repo) (ghrCommitOid repo) workDir >>= either die pure
+          mRecipe <- either (const Nothing) Just <$> loadRecipeDir workDir
+          pkgCfg0 <- applyPkgCaps cfg sKey >>= either die pure
+          optPaths <- resolveRecipeOptPrefixes pkgCfg0 mRecipe
+          let pkgCfg = withAutoOptPaths optPaths pkgCfg0
+          compiled <- compileBuildPlan pkgCfg sKey workDir mRecipe False (cfInstall fl)
+          TIO.putStr (cbpPlanKl compiled)
         _ | isTangledTargetRef parsed -> do
           ensureWorkDirs cfg
           repo <- resolveTangledTarget cfg fl target
@@ -1971,6 +2281,22 @@ main = do
                 canon <- canonicalizePath (T.unpack target)
                 recipe <- loadRecipeDir canon >>= either die pure
                 pure (recipeBaseName recipe, canon, Just recipe)
+              else if isGithubSyntax target
+                then do
+                  ensureWorkDirs cfg
+                  repo <- resolveGithubTarget fl target
+                  let src      = GithubSource (T.toLower (ghrOwner repo)) (T.toLower (ghrRepo repo)) (ghrPkgDir repo)
+                      sKey     = sourceKey src
+                      cloneDir = githubCloneDir (cfgCacheDir cfg) (ghrOwner repo) (ghrRepo repo)
+                      wd       = sourceWorkDir (cfgCacheDir cfg) src
+                  hasWd <- doesDirectoryExist wd
+                  when (not hasWd) $ do
+                    mTok <- if ghrPrivate repo then githubFetchToken else pure Nothing
+                    rcFetch <- runStage (stageFetchSource cfg src (ghrGitUrl repo) (Just (ghrResolvedRef repo)) (Just (ghrCommitOid repo)) mTok)
+                    when (rcFetch /= 0) (exitInt rcFetch)
+                    materializeWorktree cloneDir (ghrPkgDir repo) (ghrCommitOid repo) wd >>= either die pure
+                  mRec <- either (const Nothing) Just <$> loadRecipeDir wd
+                  pure (sKey, wd, mRec)
               else if isTangledSyntax target
                 then do
                   ensureWorkDirs cfg
@@ -2013,6 +2339,12 @@ main = do
       ensureWorkDirs cfg0
       parsed <- either (dieCode 2) pure (parseTargetRef rawTarget)
       case parsed of
+        RefGithub {} -> do
+          repo <- resolveGithubTarget defaultCommonFlags rawTarget
+          let src = GithubSource (T.toLower (ghrOwner repo)) (T.toLower (ghrRepo repo)) (ghrPkgDir repo)
+          mTok <- if ghrPrivate repo then githubFetchToken else pure Nothing
+          rc <- runPosix [] (stageFetchSource cfg0 src (ghrGitUrl repo) (Just (ghrResolvedRef repo)) (Just (ghrCommitOid repo)) mTok)
+          exitInt rc
         _ | isTangledTargetRef parsed -> do
           repo <- resolveTangledTarget cfg0 defaultCommonFlags rawTarget
           let src = TangledSource (trrRepoDid repo) (trrPkgDir repo)
@@ -2033,6 +2365,30 @@ main = do
       ensureWorkDirs cfg
       parsed <- either (dieCode 2) pure (parseTargetRef rawTarget)
       case parsed of
+        RefGithub {} -> do
+          repo <- resolveGithubTarget fl rawTarget
+          let src      = GithubSource (T.toLower (ghrOwner repo)) (T.toLower (ghrRepo repo)) (ghrPkgDir repo)
+              sKey     = sourceKey src
+              cloneDir = githubCloneDir (cfgCacheDir cfg) (ghrOwner repo) (ghrRepo repo)
+              prov     = ReviewProvenance
+                { rpSourceKind      = "github"
+                , rpRepoDid         = Just ("github:repo:" <> ghrRepoId repo)
+                , rpPkgDir          = if T.null (ghrPkgDir repo) then Nothing else Just (ghrPkgDir repo)
+                , rpKnotHost        = Just "github.com"
+                , rpOwnerDid        = Just ("github:owner:" <> ghrOwnerId repo)
+                , rpOwnerHandle     = Just (T.toLower (ghrOwner repo))
+                , rpSlug            = Just (T.toLower (ghrRepo repo))
+                , rpProvenanceClaim = Just "verified"
+                , rpOperation       = "review"
+                }
+          TIO.putStrLn ("==> Fetching GitHub repo: " <> renderSourceId src)
+          mTok <- if ghrPrivate repo then githubFetchToken else pure Nothing
+          rcFetch <- runStage (stageFetchSource cfg src (ghrGitUrl repo) (Just (ghrResolvedRef repo)) (Just (ghrCommitOid repo)) mTok)
+          when (rcFetch /= 0) (exitInt rcFetch)
+          (freshlyApproved, _) <- runNativeBatchReviewTargets cfg (cfReviewSince fl) [ReviewTarget sKey cloneDir (ghrPkgDir repo) prov]
+          if cfgSkipReview cfg
+            then TIO.putStrLn ("==> Skipped review for " <> sKey)
+            else when freshlyApproved $ TIO.putStrLn ("==> Approved " <> sKey)
         _ | isTangledTargetRef parsed -> do
           repo <- resolveTangledTarget cfg fl rawTarget
           let src      = TangledSource (trrRepoDid repo) (trrPkgDir repo)
@@ -2248,7 +2604,7 @@ main = do
     ActSyncInstall fl targets -> do
       let cfg = applyCommonFlags fl cfg0
       repoSet <- queryRepoNames cfg >>= either die pure
-      let (repoTargets, nonRepoTargets) = partition (\t -> not (isTangledSyntax t) && Set.member t repoSet) targets
+      let (repoTargets, nonRepoTargets) = partition (\t -> not (isTangledSyntax t || isGithubSyntax t) && Set.member t repoSet) targets
       when (not (null repoTargets)) $
         if cfDryRun fl
           then TIO.putStrLn ("==> [dry-run] official install: " <> T.unwords repoTargets)
@@ -2277,6 +2633,11 @@ isTangledSyntax t = case parseTargetRef t of
   Right r -> isTangledTargetRef r
   Left _  -> False
 
+isGithubSyntax :: Text -> Bool
+isGithubSyntax t = case parseTargetRef t of
+  Right r -> isGithubTargetRef r
+  Left _  -> False
+
 runCheckUpdates :: MaurConfig -> SourceScope -> Bool -> IO ()
 runCheckUpdates cfg0 scope develFlag = do
   let cfg  = cfg0 { cfgDevel = cfgDevel cfg0 || develFlag }
@@ -2284,12 +2645,17 @@ runCheckUpdates cfg0 scope develFlag = do
   bindings     <- either (const emptyBindingsStore) id <$> readBindings cfg
   installedMap <- queryInstalled cfg >>= either die pure
   foreignPkgs  <- queryForeign cfg >>= either die pure
-  let boundTangledNames = Set.fromList [nm | (nm, b) <- Map.toList (bsPackages bindings), pbSourceKind b == "tangled"]
-      aurForeignPkgs    = filter (\ip -> not (Set.member (ipName ip) boundTangledNames)) foreignPkgs
+  let boundNonAurNames = Set.fromList [nm | (nm, b) <- Map.toList (bsPackages bindings), pbSourceKind b `elem` ["tangled", "github"]]
+      boundGithubNames = Set.fromList [nm | (nm, b) <- Map.toList (bsPackages bindings), pbSourceKind b == "github"]
+      aurForeignPkgs   = filter (\ip -> not (Set.member (ipName ip) boundNonAurNames)) foreignPkgs
   when ("tangled" `elem` srcs) $ do
     tUps <- detectTangledUpdates cfg installedMap bindings
     forM_ tUps $ \(nm, b, _, tgtLbl) ->
       TIO.putStrLn (nm <> " " <> pbInstalledVer b <> " -> " <> tgtLbl <> " [tangled]")
+  when ("github" `elem` srcs || (scope == ScopeDefault && not (Set.null boundGithubNames))) $ do
+    gUps <- detectGithubUpdates cfg installedMap bindings
+    forM_ gUps $ \(nm, b, _, tgtLbl, _) ->
+      TIO.putStrLn (nm <> " " <> pbInstalledVer b <> " -> " <> tgtLbl <> " [github]")
   when ("aur" `elem` srcs) $ do
     (outdated, _, _, _) <- detectAurUpdates cfg aurForeignPkgs
     forM_ outdated $ \e ->
@@ -2303,11 +2669,11 @@ runRemoteBuildOrInstall cfg fl targets doInstall skipUpToDate = do
   installedMap <- queryInstalled cfg >>= either die pure
   repoSet      <- queryRepoNames cfg >>= either die pure
   let installedSet = Map.keysSet installedMap
-      hasTangledTarget =
-        any isTangledSyntax targets
-          || scope == ScopeTangledOnly
-          || any (\t -> Map.member t (bsPackages bindings) && maybe False (\b -> pbSourceKind b == "tangled") (Map.lookup t (bsPackages bindings))) targets
-  if not hasTangledTarget && "aur" `elem` srcs && not ("tangled" `elem` srcs)
+      hasNonAurTarget =
+        any (\t -> isTangledSyntax t || isGithubSyntax t) targets
+          || scope `elem` [ScopeTangledOnly, ScopeGithubOnly]
+          || any (\t -> maybe False (\b -> pbSourceKind b `elem` ["tangled", "github"]) (Map.lookup t (bsPackages bindings))) targets
+  if not hasNonAurTarget && "aur" `elem` srcs && not ("tangled" `elem` srcs) && not ("github" `elem` srcs)
     then do
       -- Fast classic AUR path (100% identical to pre-Tangled behavior)
       let aurNames = [maybe t id (T.stripPrefix "aur/" t) | t <- targets]
@@ -2358,7 +2724,32 @@ resolveRequestedTargets cfg fl _scope srcs bindings = go [] [] Map.empty
     go metas tgts ops [] = pure (reverse metas, reverse tgts, ops)
     go metas tgts ops (raw : rest) = do
       parsed <- either (dieCode 2) pure (parseTargetRef raw)
-      if isTangledTargetRef parsed
+      if isGithubTargetRef parsed
+        then do
+          repo <- resolveGithubTarget fl raw
+          rec  <- fetchGithubRemoteRecipe cfg repo >>= either die pure
+          when (not (ghmHasKbuild rec || ghmHasSrcInfo rec)) $
+            die ("cannot plan GitHub package " <> raw <> ": missing .SRCINFO (and no KBUILD.kl); inspect with `maur inspect " <> raw <> "` first.")
+          let mInlineRef = case parsed of RefGithub _ _ _ r -> r; _ -> Nothing
+              effRef = case cfGitRef fl of Just r -> Just r; Nothing -> mInlineRef
+              tmode  = githubTrackingModeFor effRef repo
+              pnames = ghmPkgNames rec
+              pms    = [githubRecipeToMeta rec tmode nm | nm <- pnames]
+              src    = GithubSource (T.toLower (ghrOwner repo)) (T.toLower (ghrRepo repo)) (ghrPkgDir repo)
+              provDrift = any (\nm -> case Map.lookup nm (bsPackages bindings) of
+                Just b | pbSourceKind b == "github" ->
+                  maybe False (/= ghrRepoId repo) (pbGithubRepoId b)
+                    || maybe False (/= ghrOwnerId repo) (pbGithubOwnerId b)
+                _ -> False) pnames
+              isBranchSwitch = any (\nm -> case Map.lookup nm (bsPackages bindings) of
+                Just b | bindingSourceId b == Just src && pbTrackedRef b /= Just (ghrResolvedRef repo) -> True
+                _ -> False) pnames
+              ops'
+                | provDrift      = Map.insert src "provenance_drift" ops
+                | isBranchSwitch = Map.insert src "branch_switch" ops
+                | otherwise      = ops
+          go (reverse pms ++ metas) (Left src : tgts) ops' rest
+        else if isTangledTargetRef parsed
         then do
           repo <- resolveTangledTarget cfg fl raw
           rec  <- fetchTangledRemoteRecipe cfg repo >>= either die pure
@@ -2392,7 +2783,7 @@ resolveRequestedTargets cfg fl _scope srcs bindings = go [] [] Map.empty
             case Map.lookup nm (cfgProviders cfg) of
               Just qualRef -> go metas tgts ops (qualRef : rest)
               Nothing ->
-                -- 2. Check existing Tangled binding in bindings.json
+                -- 2. Check existing Tangled or GitHub binding in bindings.json
                 case Map.lookup nm (bsPackages bindings) of
                   Just b | pbSourceKind b == "tangled", Just rdid <- pbRepoDid b, "tangled" `elem` srcs -> do
                     let dirArg = if T.null (pbPkgDir b) then Nothing else Just (pbPkgDir b)
@@ -2400,6 +2791,14 @@ resolveRequestedTargets cfg fl _scope srcs bindings = go [] [] Map.empty
                     rec  <- fetchTangledRemoteRecipe cfg repo >>= either die pure
                     let pm = tangledRecipeToMeta rec (pbTrackingMode b) nm
                     go (pm : metas) (Left (pmSource pm) : tgts) ops rest
+                  Just b | pbSourceKind b == "github", Just o <- pbOwnerHandle b, Just r <- pbSlug b -> do
+                    repo <- githubResolve o r (pbPkgDir b) (pbTrackedRef b) >>= either die pure
+                    rec  <- fetchGithubRemoteRecipe cfg repo >>= either die pure
+                    let pm = githubRecipeToMeta rec (pbTrackingMode b) nm
+                        drifted = maybe False (/= ghrRepoId repo) (pbGithubRepoId b)
+                                    || maybe False (/= ghrOwnerId repo) (pbGithubOwnerId b)
+                        ops' = if drifted then Map.insert (pmSource pm) "provenance_drift" ops else ops
+                    go (pm : metas) (Left (pmSource pm) : tgts) ops' rest
                   _ -> do
                     -- 3. Check AUR (if enabled)
                     mAur <- if "aur" `elem` srcs
@@ -2471,16 +2870,53 @@ runUnvoteAction cfg fl ref = do
       <> tvrActingHandle res <> " (deleted " <> T.pack (show (tvrDeletedCount res)) <> " record(s))"
       <> maybe "" (\s -> " [settlement=" <> s <> "]") (tvrSettlement res)
 
+-- | Resolve feedback target across Tangled, AUR (@aur/<pkg>@), and GitHub
+-- (@gh:<o>/<r>@ / @github/<o>/<r>@ / @https://github.com/...@), following any
+-- canonical Tangled @feedback_uri@ declared in @KBUILD.kl@ or @PKGBUILD@ @xdata@.
+resolveFeedbackTarget :: MaurConfig -> CommonFlags -> Text -> IO (TangledResolvedRepo, Maybe Text, Text)
+resolveFeedbackTarget cfg fl rawRef = do
+  parsed <- either (dieCode 2) pure (parseTargetRef rawRef)
+  case parsed of
+    RefAur nm -> do
+      rec <- fetchAurRemoteRecipe cfg nm >>= either die pure
+      followCrossForgeUri ("aur/" <> nm) (armFeedbackUri rec)
+    RefGithub {} -> do
+      ghRepo <- resolveGithubTarget fl rawRef
+      rec    <- fetchGithubRemoteRecipe cfg ghRepo >>= either die pure
+      let lbl = "github/" <> ghrOwner ghRepo <> "/" <> ghrRepo ghRepo
+                  <> (if T.null (ghrPkgDir ghRepo) then "" else "//" <> ghrPkgDir ghRepo)
+      followCrossForgeUri lbl (ghmFeedbackUri rec)
+    _ -> do
+      bindings <- either (const emptyBindingsStore) id <$> readBindings cfg
+      case (isTangledTargetRef parsed, Map.lookup rawRef (bsPackages bindings)) of
+        (False, Just b) | pbSourceKind b == "github", Just o <- pbOwnerHandle b, Just r <- pbSlug b -> do
+          ghRepo <- githubResolve o r (pbPkgDir b) (pbTrackedRef b) >>= either die pure
+          rec    <- fetchGithubRemoteRecipe cfg ghRepo >>= either die pure
+          followCrossForgeUri ("github/" <> o <> "/" <> r) (ghmFeedbackUri rec)
+        _ -> do
+          repo <- resolveTangledOrBound cfg fl rawRef
+          rec  <- fetchTangledRemoteRecipe cfg repo >>= either die pure
+          pure (repo, trmFeedbackUri rec, fromMaybe (trrOwnerDid repo) (trrOwnerHandle repo) <> "/" <> trrSlug repo)
+  where
+    followCrossForgeUri srcLbl Nothing =
+      dieCode 4 ("no canonical Tangled feedback_uri configured in KBUILD.kl or PKGBUILD for " <> srcLbl)
+    followCrossForgeUri srcLbl (Just uri) =
+      case extractFeedbackUriRepoDid uri of
+        Nothing ->
+          dieCode 6 ("malformed feedback_uri in " <> srcLbl <> ": " <> uri)
+        Just repoDid -> do
+          repo <- tangledResolve cfg repoDid Nothing Nothing >>= either dieTangled pure
+          pure (repo, Just uri, srcLbl <> " -> " <> fromMaybe (trrOwnerDid repo) (trrOwnerHandle repo) <> "/" <> trrSlug repo)
+
 runFeedbackListAction :: MaurConfig -> CommonFlags -> Text -> IO ()
 runFeedbackListAction cfg fl ref = do
-  repo <- resolveTangledOrBound cfg fl ref
-  rec  <- fetchTangledRemoteRecipe cfg repo >>= either die pure
-  fres <- tangledFeedbackResolve cfg (trrKnotUrl repo) (trrRepoDid repo) (trmFeedbackUri rec) True >>= either dieTangled pure
+  (repo, mUri, dispLbl) <- resolveFeedbackTarget cfg fl ref
+  fres <- tangledFeedbackResolve cfg (trrKnotUrl repo) (trrRepoDid repo) mUri True >>= either dieTangled pure
   case tfrCanonical fres of
     Just ticket -> do
       TIO.putStrLn ("=== Feedback: " <> tftTitle ticket <> " [" <> tftState ticket <> "] ===")
       TIO.putStrLn ("  uri      : " <> tftUri ticket <> " (verified)")
-      TIO.putStrLn ("  repo     : " <> fromMaybe (trrOwnerDid repo) (trrOwnerHandle repo) <> "/" <> trrSlug repo)
+      TIO.putStrLn ("  repo     : " <> dispLbl)
       flist <- tangledFeedbackList cfg (trrKnotUrl repo) (trrRepoDid repo) (tftRkey ticket) 50 >>= either dieTangled pure
       if null (tflComments flist)
         then TIO.putStrLn "\n(no comments yet)"
@@ -2492,7 +2928,7 @@ runFeedbackListAction cfg fl ref = do
           TIO.putStrLn ("\n" <> indent <> "[" <> tfcRkey c <> "] " <> who <> whenTs <> repTag)
           forM_ (T.lines (tfcBody c)) (\ln -> TIO.putStrLn (indent <> "  " <> ln))
     Nothing -> do
-      TIO.putStrLn ("(no canonical feedback_uri configured in KBUILD.kl or PKGBUILD for " <> trrSlug repo <> ")")
+      TIO.putStrLn ("(no canonical feedback_uri configured in KBUILD.kl or PKGBUILD for " <> dispLbl <> ")")
       when (not (null (tfrHints fres))) $ do
         TIO.putStrLn "\nNon-authoritative issue hints (NOT canonical; maintainer should run `maur feedback setup`):"
         forM_ (tfrHints fres) $ \h ->
@@ -2515,11 +2951,10 @@ readCommentFromEditor = do
 
 runFeedbackPostAction :: MaurConfig -> CommonFlags -> Text -> Maybe Text -> Bool -> Maybe Text -> Bool -> IO ()
 runFeedbackPostAction cfg fl ref mMsg useEd mReply resume = do
-  repo <- resolveTangledOrBound cfg fl ref
-  rec  <- fetchTangledRemoteRecipe cfg repo >>= either die pure
-  uri <- case trmFeedbackUri rec of
+  (repo, mUri, dispLbl) <- resolveFeedbackTarget cfg fl ref
+  uri <- case mUri of
     Just u  -> pure u
-    Nothing -> dieCode 4 ("no canonical feedback_uri configured for " <> trrSlug repo <> "; refusing to post to unverified issues.")
+    Nothing -> dieCode 4 ("no canonical feedback_uri configured for " <> dispLbl <> "; refusing to post to unverified issues.")
   fres <- tangledFeedbackResolve cfg (trrKnotUrl repo) (trrRepoDid repo) (Just uri) False >>= either dieTangled pure
   ticket <- case tfrCanonical fres of
     Just t  -> pure t

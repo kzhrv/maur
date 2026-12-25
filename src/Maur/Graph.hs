@@ -13,6 +13,7 @@ module Maur.Graph
   , PkgMeta (..)
   , aurPkgToMeta
   , tangledRecipeToMeta
+  , githubRecipeToMeta
   , UnifiedDepEnv (..)
   , emptyUnifiedDepEnv
   , UnifiedBuildPlan (..)
@@ -28,10 +29,12 @@ import Data.Ord (Down (..), comparing)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as T
 
 import Maur.Aur (AurPkg (..), aurGitUrl, aurInfo, aurSearchByProvides)
 import Maur.Bindings (TrackingMode (..))
 import Maur.Config (MaurConfig)
+import Maur.Github (GithubRemoteRecipe (..), GithubResolvedRepo (..))
 import Maur.Pacman (queryRepoProvider, queryUnsatisfiedDeps)
 import Maur.Source (SourceId (..), renderSourceId)
 import Maur.SrcInfo (DepSpec (..), parseDepSpec, renderDepSpec)
@@ -328,6 +331,8 @@ data PkgMeta = PkgMeta
   , pmOwnerDid     :: !(Maybe Text)
   , pmOwnerHandle  :: !(Maybe Text)
   , pmSlug         :: !(Maybe Text)
+  , pmGithubRepoId :: !(Maybe Text)
+  , pmGithubOwnerId:: !(Maybe Text)
   , pmProvenance   :: !(Maybe TangledProvenance)
   , pmIsPrivate    :: !Bool
   , pmTrackingMode :: !TrackingMode
@@ -357,6 +362,8 @@ aurPkgToMeta cfg p = PkgMeta
   , pmOwnerDid     = Nothing
   , pmOwnerHandle  = Nothing
   , pmSlug         = Nothing
+  , pmGithubRepoId = Nothing
+  , pmGithubOwnerId= Nothing
   , pmProvenance   = Nothing
   , pmIsPrivate    = False
   , pmTrackingMode = TrackDefaultBranch
@@ -391,10 +398,48 @@ tangledRecipeToMeta rec tmode pkgNm =
        , pmOwnerDid     = Just (trrOwnerDid repo)
        , pmOwnerHandle  = trrOwnerHandle repo
        , pmSlug         = Just (trrSlug repo)
+       , pmGithubRepoId = Nothing
+       , pmGithubOwnerId= Nothing
        , pmProvenance   = Just (trrProvenance repo)
        , pmIsPrivate    = trrVisibility repo /= "public"
        , pmTrackingMode = tmode
        , pmSplitNames   = trmPkgNames rec
+       }
+
+githubRecipeToMeta :: GithubRemoteRecipe -> TrackingMode -> Text -> PkgMeta
+githubRecipeToMeta rec tmode pkgNm =
+  let repo = ghmResolved rec
+      src  = GithubSource (T.toLower (ghrOwner repo)) (T.toLower (ghrRepo repo)) (ghrPkgDir repo)
+      ownerLbl = Just $
+        "github/" <> ghrOwner repo <> "/" <> ghrRepo repo
+          <> (if ghrPkgDir repo == "" then "" else "//" <> ghrPkgDir repo)
+  in PkgMeta
+       { pmSource       = src
+       , pmName         = pkgNm
+       , pmPkgBase      = ghmPkgBase rec
+       , pmVersion      = ghmVersion rec
+       , pmDesc         = ghmDesc rec
+       , pmUrl          = ghmUrl rec
+       , pmOwnerLabel   = ownerLbl
+       , pmVotes        = ghrStars repo
+       , pmDepends      = ghmDepends rec
+       , pmMakeDepends  = ghmMakeDepends rec
+       , pmCheckDepends = ghmCheckDepends rec
+       , pmOptDepends   = ghmOptDepends rec
+       , pmProvides     = ghmProvides rec
+       , pmGitUrl       = ghrGitUrl repo
+       , pmGitRef       = Just (ghrResolvedRef repo)
+       , pmCommitOid    = Just (ghrCommitOid repo)
+       , pmKnotHost     = Just "github.com"
+       , pmOwnerDid     = Just ("github:owner:" <> ghrOwnerId repo)
+       , pmOwnerHandle  = Just (T.toLower (ghrOwner repo))
+       , pmSlug         = Just (T.toLower (ghrRepo repo))
+       , pmGithubRepoId = Just (ghrRepoId repo)
+       , pmGithubOwnerId= Just (ghrOwnerId repo)
+       , pmProvenance   = Nothing
+       , pmIsPrivate    = ghrPrivate repo
+       , pmTrackingMode = tmode
+       , pmSplitNames   = ghmPkgNames rec
        }
 
 data UnifiedDepEnv = UnifiedDepEnv

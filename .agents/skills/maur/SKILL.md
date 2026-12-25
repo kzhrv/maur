@@ -23,9 +23,10 @@ description: >-
 ## 2. Target Refs & Anonymous vs. Authenticated Commands
 
 ### Target Reference Forms
-- `yay` — classic AUR package (or Tangled package if already bound in `$XDG_STATE_HOME/maur/bindings.json`)
-- `aur/<pkg>` — force classic AUR
+- `yay` — classic AUR package (or bound Tangled/GitHub package in `$XDG_STATE_HOME/maur/bindings.json`)
+- `aur/<pkg>` — explicit classic AUR (supports zero-exec `maur inspect aur/<pkg>` and cross-forge `maur feedback list aur/<pkg>`)
 - `owner/slug`, `owner/slug//pkgdir@ref`, `did:plc:...` — decentralized Tangled repo (e.g. `kzhrv.tngl.sh/kline`, `kzhrv.tngl.sh/maur//tangled`)
+- `gh:<owner>/<repo>`, `github/<owner>/<repo>`, `https://github.com/<owner>/<repo>[//pkgdir][@ref]` — GitHub repo (zero-exec inspect, permanent `repo_id`/`owner_id` provenance in `bindings.json`, `--github` search)
 - `.` or `<local-dir>` — local `KBUILD.kl` or `PKGBUILD` directory
 
 ### Anonymous vs. Authenticated Tangled Split

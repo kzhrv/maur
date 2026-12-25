@@ -25,12 +25,13 @@ import Kline.Backend.Sim (MockOS (..), SimMount (..), defaultMockOS, runSim)
 import Kline.Backend.Verify (VerifySummary (..), verify, verifyReport)
 import Kline.Frontend.Meta (MetaVal (..))
 
-import Maur.Aur (AurPkg (..), aurGitUrl, aurInfoUrl, aurSearchByProvidesUrl, aurSearchUrl, decodeAurResponse, sortSearchResults)
+import Maur.Aur (AurPkg (..), AurRemoteRecipe (..), aurGitUrl, aurInfoUrl, aurPlainBlobUrl, aurSearchByProvidesUrl, aurSearchUrl, decodeAurResponse, parseAurRemoteRecipe, sortSearchResults)
 import Maur.Bindings
   ( BindingsStore (..)
   , PkgBinding (..)
   , ReconcileStatus (..)
   , TrackingMode (..)
+  , bindingSourceId
   , detectProviderSwitch
   , parseBindingsJson
   , readBindings
@@ -70,6 +71,16 @@ import Maur.Forge
   , selectPushRemotes
   , validateAurTreeEntries
   )
+import Maur.Github
+  ( GithubRemoteRecipe (..)
+  , GithubResolvedRepo (..)
+  , GithubSearchHit (..)
+  , decodeGithubCodeSearch
+  , decodeGithubCommitSha
+  , decodeGithubRepoJson
+  , decodeGithubRepoSearch
+  , parseGithubRemoteRecipe
+  )
 import Maur.Graph
   ( BuildPlan (..)
   , DepEnv (..)
@@ -82,6 +93,7 @@ import Maur.Graph
   , classifyTangledDepChoice
   , emptyDepEnv
   , emptyUnifiedDepEnv
+  , githubRecipeToMeta
   , planBuildOrder
   , planUnifiedBuildOrder
   , pruneSkipped
@@ -201,11 +213,13 @@ import Maur.Review
 import Maur.Source
   ( SourceId (..)
   , TargetRef (..)
+  , githubCloneDir
   , mergeGitRefOverride
   , mergePkgDirOverride
   , normalizePkgDir
   , parseProviderEntry
   , parseTargetRef
+  , renderSourceId
   , sourceKey
   )
 import Maur.Tangled
@@ -239,6 +253,7 @@ import Maur.Tangled
 import Maur.Xdata
   ( XdataResult (..)
   , checkDualRecipeParityMeta
+  , extractFeedbackUriRepoDid
   , parsePkgbuildXdata
   , upsertKbuildFeedbackMeta
   , upsertPkgbuildFeedbackXdata
@@ -2580,6 +2595,8 @@ testPhase2TangledIntegration = do
         { pbSourceKind      = "tangled"
         , pbSourceKey       = sourceKey (TangledSource "did:plc:repo1" "gtk+")
         , pbRepoDid         = Just "did:plc:repo1"
+        , pbGithubRepoId    = Nothing
+        , pbGithubOwnerId   = Nothing
         , pbPkgDir          = "gtk+"
         , pbPkgBase         = "gtk+"
         , pbKnotHost        = Just "knot1.tangled.sh"
@@ -3361,6 +3378,200 @@ testMultiForgeSync = do
   pure [rClassify, rAurTree, rCli, rLive]
 
 -- ---------------------------------------------------------------------------
+-- 22. Multi-Forge Consumer Parity (AUR Zero-Exec Inspect & GitHub Consumer)
+
+testGithubAndAurInspectParity :: IO [TestResult]
+testGithubAndAurInspectParity = do
+  p <- getProcessID
+  let tmp = "/tmp/maur-gh-aur-" <> show p
+  createDirectoryIfMissing True tmp
+  let cfg0 = mkMaurConfig tmp
+
+  -- 1. GitHub target reference grammar, SourceId keys, and CLI --github scope
+  let ghSrc = GithubSource "kzhrv" "maur" "tangled"
+  rGhRefs <- assertEq "Maur.Source parses github/, gh:, and https://github.com/ refs and Maur.Cli parses --github"
+    ( Right (RefGithub "kzhrv" "kline" "" Nothing)
+    , Right (RefGithub "kzhrv" "kline" "" Nothing)
+    , Right (RefGithub "kzhrv" "kline" "" (Just "v0.2.0"))
+    , Right (RefGithub "kzhrv" "maur" "tangled" (Just "main"))
+    , True -- invalid gh:onlyowner rejected
+    , "github/kzhrv/maur//tangled"
+    , True
+    , Right (ActSearchScoped ScopeGithubOnly Nothing False ["kline"])
+    , Right (ActCheckUpdatesScoped ScopeGithubOnly True)
+    )
+    ( parseTargetRef "github/kzhrv/kline"
+    , parseTargetRef "gh:KZHRV/Kline"
+    , parseTargetRef "https://github.com/kzhrv/kline.git@v0.2.0"
+    , parseTargetRef "gh:kzhrv/maur//tangled@main"
+    , either (const True) (const False) (parseTargetRef "gh:onlyowner")
+    , renderSourceId ghSrc
+    , "github--kzhrv--maur--tangled-" `T.isPrefixOf` sourceKey ghSrc
+        && ("packages" </> "github" </> "kzhrv--maur") `isSuffixOf` githubCloneDir (cfgCacheDir cfg0) "kzhrv" "maur"
+    , parseCliArgs ["search", "--github", "kline"]
+    , parseCliArgs ["checkupdates", "--github", "--devel"]
+    )
+
+  -- 2. Maur.Github pure JSON decoders (repo, commit, code search, repo search)
+  let rawRepo = "{\"id\":987654321,\"name\":\"kline\",\"owner\":{\"login\":\"kzhrv\",\"id\":123456},\"default_branch\":\"main\",\"description\":\"Continuation shell\",\"stargazers_count\":42,\"private\":false,\"html_url\":\"https://github.com/kzhrv/kline\",\"clone_url\":\"https://github.com/kzhrv/kline.git\"}"
+      rawCommit = "{\"sha\":\"52ffb04a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e\"}"
+      rawCode = "{\"items\":[{\"path\":\"KBUILD.kl\",\"repository\":{\"name\":\"kline\",\"owner\":{\"login\":\"kzhrv\"},\"description\":\"Continuation shell\",\"stargazers_count\":42,\"html_url\":\"https://github.com/kzhrv/kline\"}},{\"path\":\".SRCINFO\",\"repository\":{\"name\":\"kline\",\"owner\":{\"login\":\"kzhrv\"},\"description\":\"Continuation shell\",\"stargazers_count\":42,\"html_url\":\"https://github.com/kzhrv/kline\"}}]}"
+      rawRepos = "{\"items\":[{\"name\":\"kline\",\"owner\":{\"login\":\"kzhrv\"},\"description\":\"Continuation shell\",\"stargazers_count\":42,\"html_url\":\"https://github.com/kzhrv/kline\"}]}"
+  rGhDec <- assertEq "Maur.Github decodes repo (permanent repo_id/owner_id), commit SHA, code search, and repo search JSON"
+    ( Right ("kzhrv", "kline", "987654321", "123456", "main", 42, False)
+    , Right "52ffb04a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e"
+    , Right [("kzhrv", "kline", "", ["KBUILD.kl", ".SRCINFO"])]
+    , Right [("kzhrv", "kline", 42)]
+    )
+    ( (\(o, r, rid, oid, br, _, st, pr, _, _) -> (o, r, rid, oid, br, st, pr)) <$> decodeGithubRepoJson rawRepo
+    , decodeGithubCommitSha rawCommit
+    , map (\h -> (gshOwner h, gshRepo h, gshPkgDir h, gshRecipeFiles h)) <$> decodeGithubCodeSearch rawCode
+    , map (\h -> (gshOwner h, gshRepo h, gshStars h)) <$> decodeGithubRepoSearch rawRepos
+    )
+
+  -- 3. Zero-exec remote recipe parsing for both GitHub and AUR (dual-recipe parity + cross-forge feedback_uri)
+  let kbTxt = T.unlines
+        [ "meta {"
+        , "  name = \"demo-bin\""
+        , "  version = \"1.2.3\""
+        , "  release = 1"
+        , "  description = \"Demo package\""
+        , "  url = \"https://example.org/demo\""
+        , "  arch = [\"x86_64\"]"
+        , "  depends = [\"glibc\"]"
+        , "  makedepends = [\"squashfs-tools\"]"
+        , "  provides = [\"demo=1.2.3\"]"
+        , "  conflicts = [\"demo\"]"
+        , "  optdepends = [\"libnotify: notifications\"]"
+        , "  feedback_uri = \"at://did:plc:repo123/org.tangled.track.ticket/1\""
+        , "}"
+        , "entry build { exit 0 }"
+        ]
+      siTxt = T.unlines
+        [ "pkgbase = demo-bin"
+        , "\tpkgdesc = Demo package"
+        , "\tpkgver = 1.2.3"
+        , "\tpkgrel = 1"
+        , "\turl = https://example.org/demo"
+        , "\tarch = x86_64"
+        , "\tmakedepends = squashfs-tools"
+        , "\tdepends = glibc"
+        , "\toptdepends = libnotify: notifications"
+        , "\tprovides = demo=1.2.3"
+        , "\tconflicts = demo"
+        , "pkgname = demo-bin"
+        ]
+      pbTxt = "pkgname=demo-bin\nxdata=('tangled.feedback.uri=at://did:plc:repo123/org.tangled.track.ticket/1')\n"
+      ghRepo = GithubResolvedRepo "kzhrv" "demo-bin" "987654321" "123456" "" "main" "main" "52ffb04a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e" "https://github.com/kzhrv/demo-bin.git" "https://github.com/kzhrv/demo-bin" (Just "Demo") 7 False
+      eGhRec = parseGithubRemoteRecipe "x86_64" ghRepo (Just kbTxt) (Just siTxt) (Just pbTxt)
+      eAurRec = parseAurRemoteRecipe "x86_64" "demo-bin" Nothing (Just kbTxt) (Just siTxt) (Just pbTxt)
+      eGhMeta = (\r -> githubRecipeToMeta r TrackDefaultBranch "demo-bin") <$> eGhRec
+  rRecipes <- assertEq "Zero-exec remote recipe inspection works identically for GitHub and AUR (with parity & feedback_uri DID extraction)"
+    ( Right ("KBUILD.kl (+PKGBUILD/.SRCINFO)", "1.2.3-1", ["demo=1.2.3"], ["demo"], Just "at://did:plc:repo123/org.tangled.track.ticket/1", [])
+    , Right ("KBUILD.kl (+PKGBUILD/.SRCINFO)", "1.2.3-1", ["demo=1.2.3"], ["demo"], Just "at://did:plc:repo123/org.tangled.track.ticket/1", [])
+    , Right (Just "987654321", Just "123456", Just "github:owner:123456")
+    , Just "did:plc:repo123"
+    , "https://aur.archlinux.org/cgit/aur.git/plain/KBUILD.kl?h=demo-bin"
+    )
+    ( (\r -> (ghmKind r, ghmVersion r, ghmProvides r, ghmConflicts r, ghmFeedbackUri r, ghmParityWarnings r)) <$> eGhRec
+    , (\r -> (armKind r, armVersion r, armProvides r, armConflicts r, armFeedbackUri r, armParityWarnings r)) <$> eAurRec
+    , (\m -> (pmGithubRepoId m, pmGithubOwnerId m, pmOwnerDid m)) <$> eGhMeta
+    , extractFeedbackUriRepoDid "at://did:plc:repo123/org.tangled.track.ticket/1"
+    , aurPlainBlobUrl cfg0 "demo-bin" "KBUILD.kl"
+    )
+
+  -- 4. Permanent github_repo_id / github_owner_id persistence in bindings.json + TierDefaultNo on provenance_drift + sealed fetch Verify
+  let bGh = PkgBinding
+        { pbSourceKind      = "github"
+        , pbSourceKey       = sourceKey (GithubSource "kzhrv" "kline" "")
+        , pbRepoDid         = Nothing
+        , pbGithubRepoId    = Just "987654321"
+        , pbGithubOwnerId   = Just "123456"
+        , pbPkgDir          = ""
+        , pbPkgBase         = "kline"
+        , pbKnotHost        = Just "github.com"
+        , pbOwnerDid        = Just "github:owner:123456"
+        , pbOwnerHandle     = Just "kzhrv"
+        , pbSlug            = Just "kline"
+        , pbTrackingMode    = TrackDefaultBranch
+        , pbTrackedRef      = Just "main"
+        , pbInstalledCommit = Just "52ffb04a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e"
+        , pbInstalledVer    = "0.2.0-1"
+        , pbSplitSiblings   = ["kline"]
+        }
+  _ <- upsertBindings cfg0 [("kline", bGh)] >>= either (error . T.unpack) pure
+  loaded <- readBindings cfg0 >>= either (error . T.unpack) pure
+  let ghTok = TangledPushToken "github.com" "x-access-token" "ghp_test_token" Nothing
+      ghFetchPlan = renderPlan (stageFetchSource cfg0 (GithubSource "kzhrv" "kline" "") "https://github.com/kzhrv/kline.git" (Just "main") (Just "52ffb04a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e") (Just ghTok))
+      ghFetchVerified = either (const False) (const True) (verifyReport (stageFetchSource cfg0 (GithubSource "kzhrv" "kline" "") "https://github.com/kzhrv/kline.git" (Just "main") (Just "52ffb04a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e") (Just ghTok)))
+      driftItem = ReviewBatchItem
+        { rbiBase               = "github--kzhrv--kline"
+        , rbiPkgDir             = ""
+        , rbiKind               = "KBUILD.kl"
+        , rbiHeadSha            = "bbb"
+        , rbiPrevSha            = Just "aaa"
+        , rbiChanged            = True
+        , rbiDirtyWorktree      = False
+        , rbiDepDelta           = []
+        , rbiPlanKl             = Nothing
+        , rbiPlanSha256         = Nothing
+        , rbiStepHashes         = Map.empty
+        , rbiPlanDelta          = []
+        , rbiDiffBytes          = "diff --git a/KBUILD.kl b/KBUILD.kl\n+ok\n"
+        , rbiDiffSha256         = sha256Hex "diff --git a/KBUILD.kl b/KBUILD.kl\n+ok\n"
+        , rbiTrackedFiles       = 1
+        , rbiSnapshotFiles      = []
+        , rbiSnapshotOmitted    = []
+        , rbiChainSummary       = ChainSummary
+            { csChainLength        = 1
+            , csLastApprovedCommit = Just "aaa"
+            , csLastUpstreamCommit = Just "aaa"
+            , csLastTreeSha256     = Nothing
+            , csLastOwnerDid       = Just "github:owner:123456"
+            , csLastKnotHost       = Just "github.com"
+            , csHasAnchor          = False
+            , csRecentRisk         = []
+            }
+        , rbiCachedAttestations = []
+        , rbiProvenance         = defaultAurProvenance { rpSourceKind = "github", rpOwnerDid = Just "github:owner:999999", rpOperation = "provenance_drift" }
+        }
+      highAtt = ReviewAttestation
+        { raHook          = "jev"
+        , raBase          = "github--kzhrv--kline"
+        , raDiffSha256    = rbiDiffSha256 driftItem
+        , raStatus        = "checked"
+        , raVerdict       = Just "no_obvious_red_flags"
+        , raModel         = Nothing
+        , raPromptVersion = Nothing
+        , raResponseId    = Nothing
+        , raProbabilities = Map.singleton "no_obvious_red_flags" 0.99
+        , raConfidence    = Just 0.99
+        , raWarnings      = []
+        , raReason        = Nothing
+        , raCached        = False
+        }
+  rProv <- assertEq "GitHub bindings round-trip permanent repo_id/owner_id, provenance_drift forces TierDefaultNo, and sealed fetch verifies"
+    ( Right loaded
+    , Just (GithubSource "kzhrv" "kline" "")
+    , Just "987654321"
+    , Just "123456"
+    , TierDefaultNo
+    , True
+    , True
+    )
+    ( parseBindingsJson (renderBindingsJson loaded)
+    , bindingSourceId bGh
+    , Map.lookup "kline" (bsPackages loaded) >>= pbGithubRepoId
+    , Map.lookup "kline" (bsPackages loaded) >>= pbGithubOwnerId
+    , determineBatchPromptTier [driftItem] (Map.singleton "github--kzhrv--kline" [highAtt])
+    , ghFetchVerified
+    , "fd.heredoc 8" `T.isInfixOf` ghFetchPlan
+    )
+
+  removeDirectoryRecursive tmp
+  pure [rGhRefs, rGhDec, rRecipes, rProv]
+
+-- ---------------------------------------------------------------------------
 -- Main
 
 main :: IO ()
@@ -3388,6 +3599,7 @@ main = do
     , testPhase3And4SocialAndPublishing
     , testKlineConstraintIntegration inSandbox
     , testMultiForgeSync
+    , testGithubAndAurInspectParity
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]

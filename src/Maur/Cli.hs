@@ -25,7 +25,7 @@ import Maur.Completions (ShellKind, parseShellKind)
 import Maur.Config (ColorMode, parseColorMode)
 
 -- | Optional CLI source scoping filter (@--aur@ / @--tangled@).
-data SourceScope = ScopeDefault | ScopeAurOnly | ScopeTangledOnly
+data SourceScope = ScopeDefault | ScopeAurOnly | ScopeTangledOnly | ScopeGithubOnly
   deriving (Eq, Show)
 
 -- | Subcommands for @maur sources [list|verify|prune]@.
@@ -370,6 +370,7 @@ parseUpgradeArgs = go
     go uo ("--step"            : rest) = go uo { uoCommon = (uoCommon uo) { cfStep = True } } rest
     go uo ("--tangled"         : rest) = go uo { uoCommon = (uoCommon uo) { cfSourceScope = ScopeTangledOnly } } rest
     go uo ("--aur"             : rest) = go uo { uoCommon = (uoCommon uo) { cfSourceScope = ScopeAurOnly } } rest
+    go uo ("--github"          : rest) = go uo { uoCommon = (uoCommon uo) { cfSourceScope = ScopeGithubOnly } } rest
     go uo ("--account" : a     : rest) = go uo { uoCommon = (uoCommon uo) { cfAccount = Just (T.pack a) } } rest
     go uo ("--user" : a        : rest) = go uo { uoCommon = (uoCommon uo) { cfAccount = Just (T.pack a) } } rest
     go uo ("--color" : v       : rest) = do
@@ -404,6 +405,7 @@ parseCommonFlags fl0 = go fl0 []
     go fl acc ("--step"            : rest) = go fl { cfStep = True } acc rest
     go fl acc ("--tangled"         : rest) = go fl { cfSourceScope = ScopeTangledOnly } acc rest
     go fl acc ("--aur"             : rest) = go fl { cfSourceScope = ScopeAurOnly } acc rest
+    go fl acc ("--github"          : rest) = go fl { cfSourceScope = ScopeGithubOnly } acc rest
     go fl acc ("--account" : a     : rest)
       | null a    = Left "--account requires a handle or DID"
       | otherwise = go fl { cfAccount = Just (T.pack a) } acc rest
@@ -606,6 +608,7 @@ extractSearchInfoFlags = go ScopeDefault Nothing []
     go sc mCol acc [] = Right (sc, mCol, reverse acc)
     go _  mCol acc ("--tangled" : rest) = go ScopeTangledOnly mCol acc rest
     go _  mCol acc ("--aur"     : rest) = go ScopeAurOnly mCol acc rest
+    go _  mCol acc ("--github"  : rest) = go ScopeGithubOnly mCol acc rest
     go sc _    acc ("--color" : v : rest) = do
       cm <- parseColorArg v
       go sc (Just cm) acc rest

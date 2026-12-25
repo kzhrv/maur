@@ -1218,7 +1218,7 @@ itemHasProvenanceRisk it =
       unverifiedTangled =
         rpSourceKind prov == "tangled" && rpProvenanceClaim prov /= Just "verified"
       riskyOp =
-        rpOperation prov `elem` ["provider_switch", "branch_switch"]
+        rpOperation prov `elem` ["provider_switch", "branch_switch", "provenance_drift"]
       ownerChanged = case (csLastOwnerDid cs, rpOwnerDid prov) of
         (Just prevO, Just curO) -> prevO /= curO
         _                       -> False
