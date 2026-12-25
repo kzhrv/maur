@@ -501,6 +501,8 @@ maur checkupdates --github                     # check updates & provenance drif
 
 #### Maintainer Workflows: Upstream Bumping (`maur bump`), Dual Recipes & Synchronized `maur push`
 
+> For complete copy-pasteable maintainer playbooks — self-hosted repos, foreign `-bin` AppImages, foreign `-src` / `#commit=` packages, migrating existing AUR packages, and day-2 maintenance — see **[WORKFLOWS.md](WORKFLOWS.md)**.
+
 A package repository can ship `KBUILD.kl` alone, `PKGBUILD`+`.SRCINFO` alone, or **both together** (for flat AUR + Tangled repos). `maur` validates dual-recipe parity across `version`, `arch`, `depends`, `makedepends`, `optdepends`, `provides`, `conflicts`, `sources`, `sha256sums`, and `feedback_uri`.
 
 Add a standard `.nvchecker.toml` (explicitly allowed by `aurweb` and compatible with `nvchecker` / `pkgctl version check`) to enable automated upstream version discovery across **GitHub**, **Tangled**, and **Git** for both binary and source recipes:

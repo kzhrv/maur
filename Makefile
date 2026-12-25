@@ -43,6 +43,7 @@ install: $(INSTALL_DEPS)
 	$(INSTALL) -Dm644 LICENSE           "$(DESTDIR)$(LICENSEDIR)/LICENSE"
 	$(INSTALL) -Dm644 README.md         "$(DESTDIR)$(DOCDIR)/README.md"
 	$(INSTALL) -Dm644 PRIMER.md         "$(DESTDIR)$(DOCDIR)/PRIMER.md"
+	$(INSTALL) -Dm644 WORKFLOWS.md      "$(DESTDIR)$(DOCDIR)/WORKFLOWS.md"
 	$(INSTALL) -Dm644 config.kl.example "$(DESTDIR)$(DOCDIR)/config.kl.example"
 	$(INSTALL) -Dm644 doc/maur.1        "$(DESTDIR)$(MANDIR)/maur.1"
 
@@ -53,7 +54,7 @@ uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/maur"
 	rm -f "$(DESTDIR)$(MANDIR)/maur.1"
 	rm -f "$(DESTDIR)$(LICENSEDIR)/LICENSE"
-	rm -f "$(DESTDIR)$(DOCDIR)/README.md" "$(DESTDIR)$(DOCDIR)/PRIMER.md" "$(DESTDIR)$(DOCDIR)/config.kl.example"
+	rm -f "$(DESTDIR)$(DOCDIR)/README.md" "$(DESTDIR)$(DOCDIR)/PRIMER.md" "$(DESTDIR)$(DOCDIR)/WORKFLOWS.md" "$(DESTDIR)$(DOCDIR)/config.kl.example"
 	rm -f "$(DESTDIR)$(BASHCOMPDIR)/maur" "$(DESTDIR)$(ZSHCOMPDIR)/_maur" "$(DESTDIR)$(FISHCOMPDIR)/maur.fish"
 	-rmdir "$(DESTDIR)$(DOCDIR)" "$(DESTDIR)$(LICENSEDIR)" 2>/dev/null || true
 

@@ -70,6 +70,7 @@ maur build .
 ## Documentation
 
 - **[Primer](PRIMER.md):** progressive walkthrough from basic upgrades to `ledger.git` auditing, interactive sandbox debugging, and writing native `KBUILD.kl` recipes.
+- **[Maintainer Workflows](WORKFLOWS.md):** copy-pasteable end-to-end playbooks for self-hosted repos, foreign `-bin` / `-src` packages, `.nvchecker.toml` bumps, migrating existing AUR packages, and day-2 maintenance across Tangled, GitHub, and AUR.
 - **Manual page:** `man maur` ([doc/maur.1](doc/maur.1)) — complete CLI, flags, sandbox stages, `config.kl` keys, environment variables, and `ledger.git` schema.
 - **Examples:** [config.kl.example](config.kl.example) and [KBUILD.kl](KBUILD.kl).
 

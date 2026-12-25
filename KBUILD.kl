@@ -90,6 +90,7 @@ entry build {
   run install -Dm644 LICENSE "$PKGDIR/usr/share/licenses/$NAME/LICENSE"
   run install -Dm644 README.md "$PKGDIR/usr/share/doc/$NAME/README.md"
   run install -Dm644 PRIMER.md "$PKGDIR/usr/share/doc/$NAME/PRIMER.md"
+  run install -Dm644 WORKFLOWS.md "$PKGDIR/usr/share/doc/$NAME/WORKFLOWS.md"
   run install -Dm644 doc/maur.1 "$PKGDIR/usr/share/man/man1/maur.1"
   run install -Dm644 config.kl.example "$PKGDIR/usr/share/doc/$NAME/config.kl.example"
   def gen_comp $shell $dir $file {
