@@ -9,9 +9,9 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getCurrentDirectory, listDirectory, removeDirectoryRecursive, removeFile)
-import System.Environment (getEnvironment, lookupEnv)
+import System.Environment (getEnvironment, getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
 import System.IO (hFlush, hPutStrLn, stderr, stdout)
 import System.Posix.Files (createNamedPipe, createSymbolicLink, setFileMode)
 import System.Posix.Process (ProcessStatus (..), exitImmediately, forkProcess, getProcessID, getProcessStatus)
@@ -257,6 +257,14 @@ import Maur.Vcs
   )
 
 data TestResult = Pass !String | Skip !String !String | Fail !String !String
+
+-- | Locate the sibling @maur@ executable inside the active Cabal build dir
+-- regardless of GHC version, host arch, version bump, or custom @--builddir@.
+findMaurBin :: IO FilePath
+findMaurBin = do
+  exe <- getExecutablePath
+  let pkgBuildDir = iterate takeDirectory exe !! 5
+  pure (pkgBuildDir </> "x" </> "maur" </> "build" </> "maur" </> "maur")
 
 isNestedSandbox :: IO Bool
 isNestedSandbox = do
@@ -2361,8 +2369,8 @@ testMilestone3SplitAndAudit = do
 
   -- 3. Live `maur shell` interactive kline sandbox REPL inside auditDir's offline pivot_root build sandbox
   --    (also inheriting upstream kline's `:entries` declaration order and `:step --ops` debugger)!
-  let maurBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/maur-0.1.0.0/x/maur/build/maur/maur"
-      shellInput = unlines
+  maurBin <- findMaurBin
+  let shellInput = unlines
         [ "hostname"
         , "sh -c 'if [ -d /home ] || [ -e /run ] || [ -e /dev/dri ]; then echo LEAK; else echo ISOLATED; fi'"
         , ":audit python3 -c 'import ctypes; ctypes.CDLL(None).syscall(425, 1, 0)'"
@@ -2824,7 +2832,7 @@ testPhase3And4SocialAndPublishing = do
 
   -- 4. End-to-end local bare-remote publishing lifecycle via compiled `maur` binary!
   repoCwd <- getCurrentDirectory
-  let maurBin = repoCwd </> "dist-newstyle/build/x86_64-linux/ghc-9.10.3/maur-0.1.0.0/x/maur/build/maur/maur"
+  maurBin <- findMaurBin
   baseEnv <- filter (\(k, _) -> k /= "XDG_CONFIG_HOME" && k /= "XDG_CACHE_HOME" && k /= "XDG_STATE_HOME") <$> getEnvironment
   let runMaurIn dir args = do
         let cp = (proc maurBin args)
