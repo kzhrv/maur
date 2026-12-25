@@ -9,7 +9,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getCurrentDirectory, listDirectory, removeDirectoryRecursive, removeFile)
-import System.Environment (getEnvironment)
+import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath ((</>))
 import System.IO (hFlush, hPutStrLn, stderr, stdout)
@@ -256,7 +256,21 @@ import Maur.Vcs
   , writeVcsShas
   )
 
-data TestResult = Pass !String | Fail !String !String
+data TestResult = Pass !String | Skip !String !String | Fail !String !String
+
+isNestedSandbox :: IO Bool
+isNestedSandbox = do
+  mStage <- lookupEnv "MAUR_STAGE"
+  mFlag  <- lookupEnv "MAUR_IN_SANDBOX"
+  pure (mStage == Just "check" || mFlag == Just "1" || mFlag == Just "true")
+
+skipIfSandboxed :: Bool -> String -> IO TestResult -> IO TestResult
+skipIfSandboxed True  name _   = pure (Skip name "nested sandbox")
+skipIfSandboxed False _    act = act
+
+skipSuiteIfSandboxed :: Bool -> String -> IO [TestResult] -> IO [TestResult]
+skipSuiteIfSandboxed True  name _   = pure [Skip name "nested sandbox"]
+skipSuiteIfSandboxed False _    act = act
 
 assertEq :: (Eq a, Show a) => String -> a -> a -> IO TestResult
 assertEq name expected actual
@@ -1143,10 +1157,10 @@ testP1ConfigAndUx = do
 -- ---------------------------------------------------------------------------
 -- 11. P2: fd.lock, subreaper/pdeathsig, and shared cache ns.bind_rw / ns.bind_ro (Sim + Plan + live Linux)
 
-testP2Hardening :: IO [TestResult]
-testP2Hardening = do
+testP2Hardening :: Bool -> IO [TestResult]
+testP2Hardening inSandbox = do
   p <- getProcessID
-  let tmp      = "/var/tmp/maur-p2-" <> show p
+  let tmp      = (if inSandbox then "/tmp/maur-p2-" else "/var/tmp/maur-p2-") <> show p
       workDir  = tmp </> "work"
       ccHost   = tmp </> "host-ccache"
       goHost   = tmp </> "host-gomod"
@@ -1204,33 +1218,34 @@ testP2Hardening = do
     )
 
   -- Live Linux 7.3 test: real rootless bind_ro (gomodcache EROFS!) + bind_rw (ccache writable!)
-  prepareSharedCacheMounts cfg workDir
-  let outFile = workDir </> "p2-out.txt"
-      liveProg = prefix (buildSandbox cfg "demo" workDir) $ closed $
-        exec (lit "/bin/sh")
-          [ ArgVal (lit "-c")
-          , ArgVal (lit $ T.unwords
-              [ "MOD=$(cat \"$GOMODCACHE/mod.txt\") ;"
-              , "if echo tamper > \"$GOMODCACHE/nope.txt\" 2>/dev/null; then GO_RO=LEAK; else GO_RO=EROFS; fi ;"
-              , "printf cached-obj > \"$CCACHE_DIR/obj.o\" ;"
-              , "printf '%s|%s' \"$MOD\" \"$GO_RO\" > '" <> T.pack outFile <> "'"
-              ])
-          ]
-  hFlush stdout
-  hFlush stderr
-  childPid <- forkProcess $ do
-    rc <- runPosix [] liveProg
-    exitImmediately (if rc == 0 then ExitSuccess else ExitFailure rc)
-  mstat <- getProcessStatus True False childPid
-  let liveCode = case mstat of
-        Just (Exited ExitSuccess)     -> 0
-        Just (Exited (ExitFailure c)) -> c
-        _                             -> 111
-  gotOut <- if liveCode == 0 then readFile outFile else pure ""
-  ccObj  <- if liveCode == 0 then readFile (ccHost </> "obj.o") else pure ""
-  rLive <- assertEq "live Linux P2 sandbox: gomodcache bind_ro enforces EROFS while ccache bind_rw writes through"
-    (0, "cached-go-module|EROFS", "cached-obj")
-    (liveCode, gotOut, ccObj)
+  rLive <- skipIfSandboxed inSandbox "live Linux P2 sandbox: gomodcache bind_ro enforces EROFS while ccache bind_rw writes through" $ do
+    prepareSharedCacheMounts cfg workDir
+    let outFile = workDir </> "p2-out.txt"
+        liveProg = prefix (buildSandbox cfg "demo" workDir) $ closed $
+          exec (lit "/bin/sh")
+            [ ArgVal (lit "-c")
+            , ArgVal (lit $ T.unwords
+                [ "MOD=$(cat \"$GOMODCACHE/mod.txt\") ;"
+                , "if echo tamper > \"$GOMODCACHE/nope.txt\" 2>/dev/null; then GO_RO=LEAK; else GO_RO=EROFS; fi ;"
+                , "printf cached-obj > \"$CCACHE_DIR/obj.o\" ;"
+                , "printf '%s|%s' \"$MOD\" \"$GO_RO\" > '" <> T.pack outFile <> "'"
+                ])
+            ]
+    hFlush stdout
+    hFlush stderr
+    childPid <- forkProcess $ do
+      rc <- runPosix [] liveProg
+      exitImmediately (if rc == 0 then ExitSuccess else ExitFailure rc)
+    mstat <- getProcessStatus True False childPid
+    let liveCode = case mstat of
+          Just (Exited ExitSuccess)     -> 0
+          Just (Exited (ExitFailure c)) -> c
+          _                             -> 111
+    gotOut <- if liveCode == 0 then readFile outFile else pure ""
+    ccObj  <- if liveCode == 0 then readFile (ccHost </> "obj.o") else pure ""
+    assertEq "live Linux P2 sandbox: gomodcache bind_ro enforces EROFS while ccache bind_rw writes through"
+      (0, "cached-go-module|EROFS", "cached-obj")
+      (liveCode, gotOut, ccObj)
 
   removeDirectoryRecursive tmp
   pure [rPlan, rSim, rLive]
@@ -1892,8 +1907,8 @@ testLedgerAndAttestations = do
 -- ---------------------------------------------------------------------------
 -- 15. Minimal pivot_root Rootfs & Pacman Dependency-Derived /opt/<subdir> Grants
 
-testPivotRootAndDepOptDerivation :: IO [TestResult]
-testPivotRootAndDepOptDerivation = do
+testPivotRootAndDepOptDerivation :: Bool -> IO [TestResult]
+testPivotRootAndDepOptDerivation inSandbox = do
   -- 1. Pure pacman -Qi parser (incl. multi-line Depends On & version stripping) + /opt extractor + staging chooser
   let sampleQi = T.unlines
         [ "Name            : rocm-hip-sdk"
@@ -1944,54 +1959,55 @@ testPivotRootAndDepOptDerivation = do
   --    - Host /home, /run, /dev/dri, and unrelated /opt/* are ENOENT!
   --    - / is EROFS (remount_ro)!
   --    - Dependency-derived /opt/rocm (when present) is the ONLY entry visible under /opt!
-  p <- getProcessID
-  let tmp     = "/tmp/maur-pivot-test-" <> show p
-      workDir = tmp </> "work"
-  createDirectoryIfMissing True workDir
-  let cfgPlain = mkMaurConfig tmp
-      cfgOpt   = withAutoOptPaths optRocm cfgPlain
-      runCheckScript outName cfgIn = do
-        let outFile = workDir </> outName
-            prog = prefix (buildSandbox cfgIn "demo" workDir) $ closed $
-              exec (lit "/bin/sh")
-                [ ArgVal (lit "-c")
-                , ArgVal (lit $ T.unwords
-                    [ "if [ -d /home ] || [ -e /run ] || [ -e /dev/dri ]; then HIDE=LEAK; else HIDE=ENOENT; fi ;"
-                    , "if touch /stray 2>/dev/null; then ROOT_RO=LEAK; else ROOT_RO=EROFS; fi ;"
-                    , "if [ -d /opt ]; then OPT_LS=$(ls -1 /opt | tr '\\n' ','); else OPT_LS=NONE; fi ;"
-                    , "printf '%s|%s|%s' \"$HIDE\" \"$ROOT_RO\" \"$OPT_LS\" > '" <> T.pack outFile <> "'"
-                    ])
-                ]
-        hFlush stdout
-        hFlush stderr
-        cpid <- forkProcess $ do
-          rc <- runPosix [] prog
-          exitImmediately (if rc == 0 then ExitSuccess else ExitFailure rc)
-        mstat <- getProcessStatus True False cpid
-        let rc :: Int
-            rc = case mstat of
-              Just (Exited ExitSuccess)     -> 0
-              Just (Exited (ExitFailure c)) -> c
-              _                             -> 111
-        got <- if rc == 0 then BS8.unpack <$> BS.readFile outFile else pure ""
-        pure (rc, got)
+  rLivePivot <- skipIfSandboxed inSandbox "live Linux pivot_root buildSandbox: /home,/run,/dev/dri & unrelated /opt are ENOENT, / is EROFS, /opt/rocm isolated per-pkg" $ do
+    p <- getProcessID
+    let tmp     = "/tmp/maur-pivot-test-" <> show p
+        workDir = tmp </> "work"
+    createDirectoryIfMissing True workDir
+    let cfgPlain = mkMaurConfig tmp
+        cfgOpt   = withAutoOptPaths optRocm cfgPlain
+        runCheckScript outName cfgIn = do
+          let outFile = workDir </> outName
+              prog = prefix (buildSandbox cfgIn "demo" workDir) $ closed $
+                exec (lit "/bin/sh")
+                  [ ArgVal (lit "-c")
+                  , ArgVal (lit $ T.unwords
+                      [ "if [ -d /home ] || [ -e /run ] || [ -e /dev/dri ]; then HIDE=LEAK; else HIDE=ENOENT; fi ;"
+                      , "if touch /stray 2>/dev/null; then ROOT_RO=LEAK; else ROOT_RO=EROFS; fi ;"
+                      , "if [ -d /opt ]; then OPT_LS=$(ls -1 /opt | tr '\\n' ','); else OPT_LS=NONE; fi ;"
+                      , "printf '%s|%s|%s' \"$HIDE\" \"$ROOT_RO\" \"$OPT_LS\" > '" <> T.pack outFile <> "'"
+                      ])
+                  ]
+          hFlush stdout
+          hFlush stderr
+          cpid <- forkProcess $ do
+            rc <- runPosix [] prog
+            exitImmediately (if rc == 0 then ExitSuccess else ExitFailure rc)
+          mstat <- getProcessStatus True False cpid
+          let rc :: Int
+              rc = case mstat of
+                Just (Exited ExitSuccess)     -> 0
+                Just (Exited (ExitFailure c)) -> c
+                _                             -> 111
+          got <- if rc == 0 then BS8.unpack <$> BS.readFile outFile else pure ""
+          pure (rc, got)
 
-  (rcNoOpt, outNoOpt) <- runCheckScript "pivot-no-opt.txt" cfgPlain
-  (rcWithOpt, outWithOpt) <- runCheckScript "pivot-with-opt.txt" cfgOpt
-  removeDirectoryRecursive tmp
+    (rcNoOpt, outNoOpt) <- runCheckScript "pivot-no-opt.txt" cfgPlain
+    (rcWithOpt, outWithOpt) <- runCheckScript "pivot-with-opt.txt" cfgOpt
+    removeDirectoryRecursive tmp
 
-  let expectedWithOpt = if null optRocm then "ENOENT|EROFS|NONE" else "ENOENT|EROFS|rocm,"
-  rLivePivot <- assertEq "live Linux pivot_root buildSandbox: /home,/run,/dev/dri & unrelated /opt are ENOENT, / is EROFS, /opt/rocm isolated per-pkg"
-    ((0, "ENOENT|EROFS|NONE"), (0, expectedWithOpt))
-    ((rcNoOpt, outNoOpt), (rcWithOpt, outWithOpt))
+    let expectedWithOpt = if null optRocm then "ENOENT|EROFS|NONE" else "ENOENT|EROFS|rocm,"
+    assertEq "live Linux pivot_root buildSandbox: /home,/run,/dev/dri & unrelated /opt are ENOENT, / is EROFS, /opt/rocm isolated per-pkg"
+      ((0, "ENOENT|EROFS|NONE"), (0, expectedWithOpt))
+      ((rcNoOpt, outNoOpt), (rcWithOpt, outWithOpt))
 
   pure [rPure, rLiveOpt, rLivePivot]
 
 -- ---------------------------------------------------------------------------
 -- 16. Compiled Canonical plan.kl, Pure Split, Caps Persistence, Ledger plan_delta & Live Execution
 
-testCompiledPlanAndStepper :: IO [TestResult]
-testCompiledPlanAndStepper = do
+testCompiledPlanAndStepper :: Bool -> IO [TestResult]
+testCompiledPlanAndStepper inSandbox = do
   -- 1. .SRCINFO checksum/source/noextract parsing & --step CLI parsing
   let siTxt = T.unlines
         [ "pkgbase = splitdemo"
@@ -2112,57 +2128,58 @@ testCompiledPlanAndStepper = do
   -- Execute compiled plan.kl steps directly in-process via executePlanEntry
   -- (proving each step isolates its own namespaces/pivot_root/Landlock/seccomp
   -- cleanly via child guard without leaking into subsequent steps!).
-  let runEntryStep pl nm = do
-        eRc <- executePlanEntry pl nm
-        pure $ case eRc of
-          Right c -> c
-          Left _  -> 99
+  rLiveExec <- skipIfSandboxed inSandbox "live Linux execution directly from compiled plan.kl (download->verify->extract->prepare->build->package->tidy->pack, zero makepkg/fakeroot, pacman -Qpi & root/root verified)" $ do
+    let runEntryStep pl nm = do
+          eRc <- executePlanEntry pl nm
+          pure $ case eRc of
+            Right c -> c
+            Left _  -> 99
 
-  rcDl   <- runEntryStep plan "download"
-  rcVer  <- runEntryStep plan "verify"
-  rcExt  <- runEntryStep plan "extract"
-  rcPrep <- runEntryStep plan "prepare"
-  rcBld  <- runEntryStep plan "build"
-  rcPkg  <- runEntryStep plan "package"
-  rcTidy <- runEntryStep plan "tidy"
-  rcPack <- runEntryStep plan "pack"
+    rcDl   <- runEntryStep plan "download"
+    rcVer  <- runEntryStep plan "verify"
+    rcExt  <- runEntryStep plan "extract"
+    rcPrep <- runEntryStep plan "prepare"
+    rcBld  <- runEntryStep plan "build"
+    rcPkg  <- runEntryStep plan "package"
+    rcTidy <- runEntryStep plan "tidy"
+    rcPack <- runEntryStep plan "pack"
 
-  -- Tampered checksum MUST fail offline verify step!
-  let badSiTxt = T.unlines
-        [ "pkgbase = hello-plan", "\tpkgver = 1.0", "\tpkgrel = 1"
-        , "\tsource = hello-1.0.tar.gz"
-        , "\tsha256sums = 0000000000000000000000000000000000000000000000000000000000000000"
-        , "pkgname = hello-plan"
-        ]
-      badSi = either (error . T.unpack) id (parseSrcInfo badSiTxt)
-  badPlan <- compileBuildPlan cfg0 "hello-plan" workDir (Just (LegacyPkgbuild workDir badSi)) False False
-  rcBadVer <- runEntryStep badPlan "verify"
+    -- Tampered checksum MUST fail offline verify step!
+    let badSiTxt = T.unlines
+          [ "pkgbase = hello-plan", "\tpkgver = 1.0", "\tpkgrel = 1"
+          , "\tsource = hello-1.0.tar.gz"
+          , "\tsha256sums = 0000000000000000000000000000000000000000000000000000000000000000"
+          , "pkgname = hello-plan"
+          ]
+        badSi = either (error . T.unpack) id (parseSrcInfo badSiTxt)
+    badPlan <- compileBuildPlan cfg0 "hello-plan" workDir (Just (LegacyPkgbuild workDir badSi)) False False
+    rcBadVer <- runEntryStep badPlan "verify"
 
-  builtFiles <- listDirectory workDir
-  let pkgArcs = filter (\f -> "hello-plan-1.0-1-any.pkg.tar" `isPrefixOf` f && not (".sig" `isSuffixOf` f)) builtFiles
-      hasPkgArc = not (null pkgArcs)
-  (pacQpiEc, pacQpiOut, _) <- case pkgArcs of
-    (f : _) -> readProcessWithExitCode "pacman" ["-Qpi", workDir </> f] ""
-    []      -> pure (ExitFailure 1, "", "")
-  (tarTvEc, tarTvOut, _) <- case pkgArcs of
-    (f : _) -> readProcessWithExitCode "bsdtar" ["-tvf", workDir </> f] ""
-    []      -> pure (ExitFailure 1, "", "")
-  hasPkgList <- doesFileExist (workDir </> ".maur-packagelist")
-  let allRootOwned txt =
-        let ls = filter (not . null) (lines txt)
-        in not (null ls) && all (\l -> case words l of (_:_:u:g:_) -> u == "root" && g == "root"; _ -> False) ls
-      pkgValid = hasPkgArc && hasPkgList && pacQpiEc == ExitSuccess
-                   && "hello-plan" `isInfixOf` pacQpiOut
-                   && tarTvEc == ExitSuccess
-                   && allRootOwned tarTvOut
-                   && ".MTREE" `isInfixOf` tarTvOut
-                   && ".BUILDINFO" `isInfixOf` tarTvOut
-  hasPkgDir <- doesDirectoryExist (workDir </> "pkg")
-  when hasPkgDir (setFileMode (workDir </> "pkg") 0o755)
+    builtFiles <- listDirectory workDir
+    let pkgArcs = filter (\f -> "hello-plan-1.0-1-any.pkg.tar" `isPrefixOf` f && not (".sig" `isSuffixOf` f)) builtFiles
+        hasPkgArc = not (null pkgArcs)
+    (pacQpiEc, pacQpiOut, _) <- case pkgArcs of
+      (f : _) -> readProcessWithExitCode "pacman" ["-Qpi", workDir </> f] ""
+      []      -> pure (ExitFailure 1, "", "")
+    (tarTvEc, tarTvOut, _) <- case pkgArcs of
+      (f : _) -> readProcessWithExitCode "bsdtar" ["-tvf", workDir </> f] ""
+      []      -> pure (ExitFailure 1, "", "")
+    hasPkgList <- doesFileExist (workDir </> ".maur-packagelist")
+    let allRootOwned txt =
+          let ls = filter (not . null) (lines txt)
+          in not (null ls) && all (\l -> case words l of (_:_:u:g:_) -> u == "root" && g == "root"; _ -> False) ls
+        pkgValid = hasPkgArc && hasPkgList && pacQpiEc == ExitSuccess
+                     && "hello-plan" `isInfixOf` pacQpiOut
+                     && tarTvEc == ExitSuccess
+                     && allRootOwned tarTvOut
+                     && ".MTREE" `isInfixOf` tarTvOut
+                     && ".BUILDINFO" `isInfixOf` tarTvOut
+    hasPkgDir <- doesDirectoryExist (workDir </> "pkg")
+    when hasPkgDir (setFileMode (workDir </> "pkg") 0o755)
 
-  rLiveExec <- assertEq "live Linux execution directly from compiled plan.kl (download->verify->extract->prepare->build->package->tidy->pack, zero makepkg/fakeroot, pacman -Qpi & root/root verified)"
-    (0, 0, 0, 0, 0, 0, 0, 0, True, True)
-    (rcDl, rcVer, rcExt, rcPrep, rcBld, rcPkg, rcTidy, rcPack, rcBadVer /= 0, pkgValid)
+    assertEq "live Linux execution directly from compiled plan.kl (download->verify->extract->prepare->build->package->tidy->pack, zero makepkg/fakeroot, pacman -Qpi & root/root verified)"
+      (0, 0, 0, 0, 0, 0, 0, 0, True, True)
+      (rcDl, rcVer, rcExt, rcPrep, rcBld, rcPkg, rcTidy, rcPack, rcBadVer /= 0, pkgValid)
 
   -- 4. Per-package caps/<pkg>.kl persistence + diffCompiledPlans + ledger.git plan.kl & plan_delta!
   let repo = tmp </> "plandemo"
@@ -2918,8 +2935,8 @@ testPhase3And4SocialAndPublishing = do
 -- 20. kline constraint hardening integration: Verify, FD-9 lock protection,
 -- bounded packagelist/capture, and semantic native KBUILD.kl plan diffing
 
-testKlineConstraintIntegration :: IO [TestResult]
-testKlineConstraintIntegration = do
+testKlineConstraintIntegration :: Bool -> IO [TestResult]
+testKlineConstraintIntegration inSandbox = do
   p <- getProcessID
   let tmp  = "/tmp/maur-kline-constraints-" <> show p
       cfg0 = mkMaurConfig tmp
@@ -3016,66 +3033,86 @@ testKlineConstraintIntegration = do
     )
 
   -- 5. Batch A: live Linux PID-1 + private /proc isolation in buildSandbox, pid_ns=false config fallback, and Verify widening detection
-  let pidCheckOut = work </> "pid-iso.txt"
-      pidCheckPy  = T.pack $ unlines
-        [ "import os, sys"
-        , "my_pid = os.getpid()"
-        , "procs = sorted(d for d in os.listdir('/proc') if d.isdigit())"
-        , "host_pid_visible = os.path.exists('/proc/' + str(" <> show p <> "))"
-        , "with open(" <> show pidCheckOut <> ", 'w') as f:"
-        , "  f.write(f'pid={my_pid};procs={\",\".join(procs)};host={host_pid_visible}')"
-        , "sys.exit(0 if (my_pid == 1 and procs == ['1'] and not host_pid_visible) else 51)"
-        ]
-      pidBoxProg :: KlineTerm r => Closed r
-      pidBoxProg = prefix (buildSandbox cfg0 "demo" work) $ closed $
-        exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit pidCheckPy)]
-  (rcLivePid, _) <- runPosixAudited [] pidBoxProg
-  pidOutTxt <- if rcLivePid == 0 then T.pack <$> readFile pidCheckOut else pure ""
   let cfgNoPid = applyConfigMeta tmp (Map.singleton "pid_ns" (MetaBool False)) cfg0
       noPidPlan = renderPlan (prefix (buildSandbox cfgNoPid "demo" work) (closed (exit 0)))
       noPidVerified = either (const False) (const True) (verify (prefix (buildSandbox cfgNoPid "demo" work) (closed (exit 0))))
   pidPlan1 <- compileBuildPlan cfg0 "semdiff" kbDir (Just rec1) False False
   pidPlan2 <- compileBuildPlan cfgNoPid "semdiff" kbDir (Just rec1) False False
   let pidDelta = diffCompiledPlans (Just (cbpPlanKl pidPlan1)) pidPlan2
-  rPidIsolation <- assertEq "Batch A: live maur buildSandbox runs as PID 1 with private /proc, pid_ns=false falls back cleanly, and diffCompiledPlans flags pid_ns removal as widening"
-    (0, "pid=1;procs=1;host=False", False, True, True, True, True, True)
-    ( rcLivePid
-    , pidOutTxt
-    , spEnablePidNs (cfgSandbox cfgNoPid)
-    , "ns.bind_rw /proc" `T.isInfixOf` noPidPlan && not ("ns.proc " `T.isInfixOf` noPidPlan)
-    , noPidVerified
-    , hasPlanCapWidening pidDelta
-    , any ("- ns:pid" `T.isInfixOf`) pidDelta
-    , any ("+ bind_rw:/proc" `T.isInfixOf`) pidDelta
-    )
+  rPidIsolation <- if inSandbox
+    then assertEq "Batch A: pid_ns=false falls back cleanly and diffCompiledPlans flags pid_ns removal as widening (static)"
+      (False, True, True, True, True, True)
+      ( spEnablePidNs (cfgSandbox cfgNoPid)
+      , "ns.bind_rw /proc" `T.isInfixOf` noPidPlan && not ("ns.proc " `T.isInfixOf` noPidPlan)
+      , noPidVerified
+      , hasPlanCapWidening pidDelta
+      , any ("- ns:pid" `T.isInfixOf`) pidDelta
+      , any ("+ bind_rw:/proc" `T.isInfixOf`) pidDelta
+      )
+    else do
+      let pidCheckOut = work </> "pid-iso.txt"
+          pidCheckPy  = T.pack $ unlines
+            [ "import os, sys"
+            , "my_pid = os.getpid()"
+            , "procs = sorted(d for d in os.listdir('/proc') if d.isdigit())"
+            , "host_pid_visible = os.path.exists('/proc/' + str(" <> show p <> "))"
+            , "with open(" <> show pidCheckOut <> ", 'w') as f:"
+            , "  f.write(f'pid={my_pid};procs={\",\".join(procs)};host={host_pid_visible}')"
+            , "sys.exit(0 if (my_pid == 1 and procs == ['1'] and not host_pid_visible) else 51)"
+            ]
+          pidBoxProg :: KlineTerm r => Closed r
+          pidBoxProg = prefix (buildSandbox cfg0 "demo" work) $ closed $
+            exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit pidCheckPy)]
+      (rcLivePid, _) <- runPosixAudited [] pidBoxProg
+      pidOutTxt <- if rcLivePid == 0 then T.pack <$> readFile pidCheckOut else pure ""
+      assertEq "Batch A: live maur buildSandbox runs as PID 1 with private /proc, pid_ns=false falls back cleanly, and diffCompiledPlans flags pid_ns removal as widening"
+        (0, "pid=1;procs=1;host=False", False, True, True, True, True, True)
+        ( rcLivePid
+        , pidOutTxt
+        , spEnablePidNs (cfgSandbox cfgNoPid)
+        , "ns.bind_rw /proc" `T.isInfixOf` noPidPlan && not ("ns.proc " `T.isInfixOf` noPidPlan)
+        , noPidVerified
+        , hasPlanCapWidening pidDelta
+        , any ("- ns:pid" `T.isInfixOf`) pidDelta
+        , any ("+ bind_rw:/proc" `T.isInfixOf`) pidDelta
+        )
 
   -- 6. Batch C: config.kl seccomp_deny=[...] live EPERM + audit + per-syscall widening gate
   let cfgDeny = applyConfigMeta tmp (Map.singleton "seccomp_deny" (MetaList [MetaStr "pkey_alloc"])) cfg0
       denyPlanTxt = renderPlan (prefix (buildSandbox cfgDeny "demo" work) (closed (exit 0)))
-      pkeyPy = T.pack $ unlines
-        [ "import ctypes, errno, sys"
-        , "libc = ctypes.CDLL(None, use_errno=True)"
-        , "ctypes.set_errno(0)"
-        , "rc = libc.syscall(ctypes.c_long(330), ctypes.c_long(0), ctypes.c_long(0))"
-        , "sys.exit(0 if (rc == -1 and ctypes.get_errno() == errno.EPERM) else 52)"
-        ]
-      denyProg :: KlineTerm r => Closed r
-      denyProg = prefix (buildSandbox cfgDeny "demo" work) $ closed $
-        exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit pkeyPy)]
-  (rcDeny, evsDeny) <- runPosixAudited [] denyProg
   denyPlanCompiled <- compileBuildPlan cfgDeny "semdiff" kbDir (Just rec1) False False
   let denyAddDelta = diffCompiledPlans (Just (cbpPlanKl pidPlan1)) denyPlanCompiled
       denyRemDelta = diffCompiledPlans (Just (cbpPlanKl denyPlanCompiled)) pidPlan1
-      hasPkeyAud   = any (\case AuditSeccomp "pkey_alloc" _ _ -> True; _ -> False) evsDeny
-  rSeccompDeny <- assertEq "Batch C: config.kl seccomp_deny enforces live EPERM + audit and gates syscall removal as widening"
-    (True, 0, True, False, True, True)
-    ( "profile=hardened deny=[pkey_alloc]" `T.isInfixOf` denyPlanTxt
-    , rcDeny
-    , hasPkeyAud
-    , hasPlanCapWidening denyAddDelta
-    , hasPlanCapWidening denyRemDelta
-    , any ("- seccomp deny:pkey_alloc" `T.isInfixOf`) denyRemDelta
-    )
+  rSeccompDeny <- if inSandbox
+    then assertEq "Batch C: config.kl seccomp_deny lowers cleanly and gates syscall removal as widening (static)"
+      (True, False, True, True)
+      ( "profile=hardened deny=[pkey_alloc]" `T.isInfixOf` denyPlanTxt
+      , hasPlanCapWidening denyAddDelta
+      , hasPlanCapWidening denyRemDelta
+      , any ("- seccomp deny:pkey_alloc" `T.isInfixOf`) denyRemDelta
+      )
+    else do
+      let pkeyPy = T.pack $ unlines
+            [ "import ctypes, errno, sys"
+            , "libc = ctypes.CDLL(None, use_errno=True)"
+            , "ctypes.set_errno(0)"
+            , "rc = libc.syscall(ctypes.c_long(330), ctypes.c_long(0), ctypes.c_long(0))"
+            , "sys.exit(0 if (rc == -1 and ctypes.get_errno() == errno.EPERM) else 52)"
+            ]
+          denyProg :: KlineTerm r => Closed r
+          denyProg = prefix (buildSandbox cfgDeny "demo" work) $ closed $
+            exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit pkeyPy)]
+      (rcDeny, evsDeny) <- runPosixAudited [] denyProg
+      let hasPkeyAud = any (\case AuditSeccomp "pkey_alloc" _ _ -> True; _ -> False) evsDeny
+      assertEq "Batch C: config.kl seccomp_deny enforces live EPERM + audit and gates syscall removal as widening"
+        (True, 0, True, False, True, True)
+        ( "profile=hardened deny=[pkey_alloc]" `T.isInfixOf` denyPlanTxt
+        , rcDeny
+        , hasPkeyAud
+        , hasPlanCapWidening denyAddDelta
+        , hasPlanCapWidening denyRemDelta
+        , any ("- seccomp deny:pkey_alloc" `T.isInfixOf`) denyRemDelta
+        )
 
   removeDirectoryRecursive tmp
   pure [rVerifyBoxes, rFdLockGuard, rUnboundedPkgList, rSemDiff, rPidIsolation, rSeccompDeny]
@@ -3085,33 +3122,38 @@ testKlineConstraintIntegration = do
 
 main :: IO ()
 main = do
+  inSandbox <- isNestedSandbox
   results <- concat <$> sequence
     [ testJsonAndAur
     , testSrcInfoAndRecipe
     , testGraph
     , testPipelinePlanAndSim
-    , testLinuxLiveMakepkgSandbox
+    , skipSuiteIfSandboxed inSandbox "Live Linux makepkg sandbox (nested pivot_root/unshare)" testLinuxLiveMakepkgSandbox
     , testReviewAndPersistence
     , testVcsDevel
     , testCliSyncAndInstall
     , testP0Hardening
     , testP1ConfigAndUx
-    , testP2Hardening
+    , testP2Hardening inSandbox
     , testP3KbuildAndCompletions
     , testHardenedBatchReview
     , testLedgerAndAttestations
-    , testPivotRootAndDepOptDerivation
-    , testCompiledPlanAndStepper
-    , testMilestone3SplitAndAudit
+    , testPivotRootAndDepOptDerivation inSandbox
+    , testCompiledPlanAndStepper inSandbox
+    , skipSuiteIfSandboxed inSandbox "Milestone 3 Split & Audit (nested pivot_root/seccomp_unotify)" testMilestone3SplitAndAudit
     , testPhase2TangledIntegration
     , testPhase3And4SocialAndPublishing
-    , testKlineConstraintIntegration
+    , testKlineConstraintIntegration inSandbox
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]
+      skipped  = length [ () | Skip _ _ <- results ]
   mapM_ report results
-  putStrLn ("\n" <> show passed <> " passed, " <> show (length failures) <> " failed.")
+  if skipped == 0
+    then putStrLn ("\n" <> show passed <> " passed, " <> show (length failures) <> " failed.")
+    else putStrLn ("\n" <> show passed <> " passed, " <> show skipped <> " skipped (nested sandbox), " <> show (length failures) <> " failed.")
   when (not (null failures)) $ exitWith (ExitFailure 1)
   where
-    report (Pass n)   = putStrLn ("  [PASS] " <> n)
-    report (Fail n m) = hPutStrLn stderr ("  [FAIL] " <> n <> "\n    " <> m)
+    report (Pass n)     = putStrLn ("  [PASS] " <> n)
+    report (Skip n why) = putStrLn ("  [SKIP] " <> n <> " (" <> why <> ")")
+    report (Fail n m)   = hPutStrLn stderr ("  [FAIL] " <> n <> "\n    " <> m)
