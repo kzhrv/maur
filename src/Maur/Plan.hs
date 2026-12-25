@@ -88,6 +88,7 @@ import Maur.Pipeline
 import Maur.Recipe
   ( Recipe (..)
   , recipeKindLabel
+  , recipeNoExtract
   , recipeSha256Sums
   , recipeSources
   , recipeVersion
@@ -542,7 +543,7 @@ compileBuildPlan cfg pkgBase workDir mRecipe includeFetch includeInstall = do
                        (pureVerifyStep cfg pkgBase workDir entriesSha256)
                    , mkStep "extract"
                        "Extract verified sources into .kbuild/src (offline)"
-                       (pureExtractStep cfg pkgBase workDir (workDir </> ".kbuild" </> "src") [] entriesSha256)
+                       (pureExtractStep cfg pkgBase workDir (workDir </> ".kbuild" </> "src") (recipeNoExtract r) entriesSha256)
                    ]
           | otherwise -> pure []
     _ ->

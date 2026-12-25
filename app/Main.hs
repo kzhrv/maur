@@ -159,10 +159,13 @@ import Maur.Recipe
   ( Recipe (..)
   , loadRecipeDir
   , recipeBaseName
+  , recipeConflicts
   , recipeDepends
   , recipeDesc
   , recipeKindLabel
   , recipeMakeDepends
+  , recipeOptDepends
+  , recipeProvides
   , recipeSources
   , recipeValidPgpKeys
   , recipeVersion
@@ -1811,31 +1814,33 @@ main = do
 
     ActInspect target -> do
       parsed <- classifyTargetRef (T.pack target) >>= either (dieCode 2) pure
+      let printLocalInspect dir = do
+            let arch = cfgArch cfg0
+            r <- loadRecipeDir dir >>= either die pure
+            TIO.putStrLn ("Kind        : " <> recipeKindLabel r)
+            TIO.putStrLn ("PackageBase : " <> recipeBaseName r)
+            TIO.putStrLn ("Version     : " <> recipeVersion r)
+            TIO.putStrLn ("Description : " <> recipeDesc r)
+            TIO.putStrLn ("Depends     : " <> T.unwords (map renderDepSpec (recipeDepends arch r)))
+            TIO.putStrLn ("MakeDepends : " <> T.unwords (map renderDepSpec (recipeMakeDepends arch r)))
+            let provs = recipeProvides arch r
+                confs = recipeConflicts arch r
+                odeps = recipeOptDepends r
+            when (not (null provs)) $
+              TIO.putStrLn ("Provides    : " <> T.unwords provs)
+            when (not (null confs)) $
+              TIO.putStrLn ("Conflicts   : " <> T.unwords confs)
+            when (not (null odeps)) $
+              TIO.putStrLn ("OptDepends  : " <> T.intercalate "; " odeps)
+            pWarns <- checkLocalDualRecipeParity arch dir
+            forM_ pWarns (\w -> TIO.putStrLn ("Warning     : " <> w))
       case parsed of
-        RefLocalDir dir -> do
-          r <- loadRecipeDir dir >>= either die pure
-          TIO.putStrLn ("Kind        : " <> recipeKindLabel r)
-          TIO.putStrLn ("PackageBase : " <> recipeBaseName r)
-          TIO.putStrLn ("Version     : " <> recipeVersion r)
-          TIO.putStrLn ("Description : " <> recipeDesc r)
-          TIO.putStrLn ("Depends     : " <> T.unwords (map renderDepSpec (recipeDepends (cfgArch cfg0) r)))
-          TIO.putStrLn ("MakeDepends : " <> T.unwords (map renderDepSpec (recipeMakeDepends (cfgArch cfg0) r)))
-          pWarns <- checkLocalDualRecipeParity (cfgArch cfg0) dir
-          forM_ pWarns (\w -> TIO.putStrLn ("Warning     : " <> w))
+        RefLocalDir dir -> printLocalInspect dir
         _ | isTangledTargetRef parsed -> do
           repo <- resolveTangledTarget cfg0 defaultCommonFlags (T.pack target)
           rec  <- fetchTangledRemoteRecipe cfg0 repo >>= either die pure
           printTangledInfo rec
-        _ -> do
-          r <- loadRecipeDir target >>= either die pure
-          TIO.putStrLn ("Kind        : " <> recipeKindLabel r)
-          TIO.putStrLn ("PackageBase : " <> recipeBaseName r)
-          TIO.putStrLn ("Version     : " <> recipeVersion r)
-          TIO.putStrLn ("Description : " <> recipeDesc r)
-          TIO.putStrLn ("Depends     : " <> T.unwords (map renderDepSpec (recipeDepends (cfgArch cfg0) r)))
-          TIO.putStrLn ("MakeDepends : " <> T.unwords (map renderDepSpec (recipeMakeDepends (cfgArch cfg0) r)))
-          pWarns <- checkLocalDualRecipeParity (cfgArch cfg0) target
-          forM_ pWarns (\w -> TIO.putStrLn ("Warning     : " <> w))
+        _ -> printLocalInspect target
 
     ActCheckUpdates develFlag ->
       runCheckUpdates cfg0 ScopeDefault develFlag
@@ -1858,7 +1863,7 @@ main = do
       canonRecipe <- canonicalizePath rDir
       canonPkgDir <- canonicalizePath pDir
       recipe <- loadRecipeDir canonRecipe >>= either die pure
-      entries <- sort . filter (/= ".PKGINFO") <$> listDirectory canonPkgDir
+      entries <- sort . filter (\e -> e /= ".PKGINFO" && e /= ".MTREE") <$> listDirectory canonPkgDir
       when (null entries) (die ("staging directory is empty: " <> T.pack canonPkgDir))
       (_, duOut, _)   <- readProcessWithExitCode "du" ["-sb", canonPkgDir] ""
       (_, dateOut, _) <- readProcessWithExitCode "date" ["+%s"] ""

@@ -18,6 +18,8 @@ module Maur.SrcInfo
   , effectiveDepends
   , effectiveMakeDepends
   , effectiveCheckDepends
+  , effectiveProvides
+  , effectiveConflicts
   , effectiveSources
   , effectiveSourceEntries
   , computeSrcInfoDepDelta
@@ -120,28 +122,31 @@ parseChecksumKey k =
 
 -- | Per-@pkgname@ overrides inside a split-package @.SRCINFO@.
 data PkgOverride = PkgOverride
-  { poName     :: !Text
-  , poDesc     :: !(Maybe Text)
-  , poDepends  :: ![DepSpec]
-  , poProvides :: ![Text]
+  { poName      :: !Text
+  , poDesc      :: !(Maybe Text)
+  , poDepends   :: ![DepSpec]
+  , poProvides  :: ![Text]
+  , poConflicts :: ![Text]
   }
   deriving (Eq, Show)
 
 -- | Structured representation of a @.SRCINFO@ file.
 data SrcInfo = SrcInfo
-  { siPkgBase      :: !Text
-  , siPkgVer       :: !Text
-  , siPkgRel       :: !Text
-  , siEpoch        :: !(Maybe Text)
-  , siPkgDesc      :: !Text
-  , siUrl          :: !(Maybe Text)
-  , siArch         :: ![Text]
-  , siLicense      :: ![Text]
-  , siDepends      :: ![DepSpec]
-  , siMakeDepends  :: ![DepSpec]
-  , siCheckDepends :: ![DepSpec]
+  { siPkgBase       :: !Text
+  , siPkgVer        :: !Text
+  , siPkgRel        :: !Text
+  , siEpoch         :: !(Maybe Text)
+  , siPkgDesc       :: !Text
+  , siUrl           :: !(Maybe Text)
+  , siArch          :: ![Text]
+  , siLicense       :: ![Text]
+  , siDepends       :: ![DepSpec]
+  , siMakeDepends   :: ![DepSpec]
+  , siCheckDepends  :: ![DepSpec]
   , siOptDepends    :: ![Text]
   , siProvides      :: ![Text]
+  , siConflicts     :: ![Text]
+  , siReplaces      :: ![Text]
   , siSources       :: ![Text]
   , siNoExtract     :: ![Text]
   , siValidPgpKeys  :: ![Text]
@@ -151,6 +156,8 @@ data SrcInfo = SrcInfo
   , siArchDepends   :: !(Map Text [DepSpec])             -- ^ e.g. depends_x86_64
   , siArchMakeDeps  :: !(Map Text [DepSpec])             -- ^ e.g. makedepends_x86_64
   , siArchCheckDeps :: !(Map Text [DepSpec])             -- ^ e.g. checkdepends_x86_64
+  , siArchProvides  :: !(Map Text [Text])                -- ^ e.g. provides_x86_64
+  , siArchConflicts :: !(Map Text [Text])                -- ^ e.g. conflicts_x86_64
   , siPackages      :: ![PkgOverride]
   }
   deriving (Eq, Show)
@@ -170,6 +177,8 @@ emptySrcInfo base = SrcInfo
   , siCheckDepends  = []
   , siOptDepends    = []
   , siProvides      = []
+  , siConflicts     = []
+  , siReplaces      = []
   , siSources       = []
   , siNoExtract     = []
   , siValidPgpKeys  = []
@@ -179,6 +188,8 @@ emptySrcInfo base = SrcInfo
   , siArchDepends   = Map.empty
   , siArchMakeDeps  = Map.empty
   , siArchCheckDeps = Map.empty
+  , siArchProvides  = Map.empty
+  , siArchConflicts = Map.empty
   , siPackages      = []
   }
 
@@ -202,22 +213,23 @@ parseSrcInfo input = do
   where
     finalize (si, Nothing)   = si { siPackages = reverse (siPackages si) }
     finalize (si, Just curP) =
-      si { siPackages = reverse (curP { poDepends = reverse (poDepends curP), poProvides = reverse (poProvides curP) } : siPackages si) }
+      si { siPackages = reverse (curP { poDepends = reverse (poDepends curP), poProvides = reverse (poProvides curP), poConflicts = reverse (poConflicts curP) } : siPackages si) }
 
     step (si, mCur) ("pkgname", name) =
       let si' = case mCur of
             Nothing -> si
-            Just p  -> si { siPackages = p { poDepends = reverse (poDepends p), poProvides = reverse (poProvides p) } : siPackages si }
-          fresh = PkgOverride name Nothing [] []
+            Just p  -> si { siPackages = p { poDepends = reverse (poDepends p), poProvides = reverse (poProvides p), poConflicts = reverse (poConflicts p) } : siPackages si }
+          fresh = PkgOverride name Nothing [] [] []
       in (si', Just fresh)
 
     -- Inside a `pkgname = ...` stanza
     step (si, Just p) (k, v) =
       let p' = case k of
-            "pkgdesc"  -> p { poDesc = Just v }
-            "depends"  -> p { poDepends = parseDepSpec v : poDepends p }
-            "provides" -> p { poProvides = v : poProvides p }
-            _          -> p
+            "pkgdesc"   -> p { poDesc = Just v }
+            "depends"   -> p { poDepends = parseDepSpec v : poDepends p }
+            "provides"  -> p { poProvides = v : poProvides p }
+            "conflicts" -> p { poConflicts = v : poConflicts p }
+            _           -> p
       in (si, Just p')
 
     -- Inside the top `pkgbase = ...` stanza
@@ -235,6 +247,8 @@ parseSrcInfo input = do
             "checkdepends" -> si { siCheckDepends = siCheckDepends si ++ [parseDepSpec v] }
             "optdepends"   -> si { siOptDepends = siOptDepends si ++ [v] }
             "provides"     -> si { siProvides = siProvides si ++ [v] }
+            "conflicts"    -> si { siConflicts = siConflicts si ++ [v] }
+            "replaces"     -> si { siReplaces = siReplaces si ++ [v] }
             "source"       -> si { siSources = siSources si ++ [v] }
             "noextract"    -> si { siNoExtract = siNoExtract si ++ [v] }
             "validpgpkeys" -> si { siValidPgpKeys = siValidPgpKeys si ++ [v] }
@@ -251,6 +265,10 @@ parseSrcInfo input = do
                   si { siArchMakeDeps = Map.insertWith (flip (++)) arch [parseDepSpec v] (siArchMakeDeps si) }
               | Just arch <- T.stripPrefix "checkdepends_" k ->
                   si { siArchCheckDeps = Map.insertWith (flip (++)) arch [parseDepSpec v] (siArchCheckDeps si) }
+              | Just arch <- T.stripPrefix "provides_" k ->
+                  si { siArchProvides = Map.insertWith (flip (++)) arch [v] (siArchProvides si) }
+              | Just arch <- T.stripPrefix "conflicts_" k ->
+                  si { siArchConflicts = Map.insertWith (flip (++)) arch [v] (siArchConflicts si) }
               | otherwise -> si
       in (si', Nothing)
 
@@ -283,6 +301,20 @@ effectiveMakeDepends arch si =
 effectiveCheckDepends :: Text -> SrcInfo -> [DepSpec]
 effectiveCheckDepends arch si =
   nub (siCheckDepends si ++ fromMaybe [] (Map.lookup arch (siArchCheckDeps si)))
+
+effectiveProvides :: Text -> SrcInfo -> [Text]
+effectiveProvides arch si =
+  nub $
+    siProvides si
+      ++ fromMaybe [] (Map.lookup arch (siArchProvides si))
+      ++ concatMap poProvides (siPackages si)
+
+effectiveConflicts :: Text -> SrcInfo -> [Text]
+effectiveConflicts arch si =
+  nub $
+    siConflicts si
+      ++ fromMaybe [] (Map.lookup arch (siArchConflicts si))
+      ++ concatMap poConflicts (siPackages si)
 
 -- | All effective sources for @arch@ (base @source@ followed by @source_\<arch\>@).
 effectiveSources :: Text -> SrcInfo -> [Text]

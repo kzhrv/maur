@@ -15,7 +15,12 @@ module Maur.Recipe
   , recipeDepends
   , recipeMakeDepends
   , recipeCheckDepends
+  , recipeOptDepends
+  , recipeProvides
+  , recipeConflicts
+  , recipeReplaces
   , recipeSources
+  , recipeNoExtract
   , recipeSha256Sums
   , recipeValidPgpKeys
   ) where
@@ -39,8 +44,10 @@ import Maur.SrcInfo
   ( DepSpec
   , SrcInfo (..)
   , effectiveCheckDepends
+  , effectiveConflicts
   , effectiveDepends
   , effectiveMakeDepends
+  , effectiveProvides
   , fullVersion
   , parseDepSpec
   , parseSrcInfo
@@ -134,9 +141,29 @@ recipeCheckDepends :: Text -> Recipe -> [DepSpec]
 recipeCheckDepends arch (LegacyPkgbuild _ si) = effectiveCheckDepends arch si
 recipeCheckDepends _    (NativeKbuild _ m)    = map parseDepSpec (fromMaybe [] (metaTextList "checkdepends" (cmMeta m)))
 
+recipeOptDepends :: Recipe -> [Text]
+recipeOptDepends (LegacyPkgbuild _ si) = siOptDepends si
+recipeOptDepends (NativeKbuild _ m)    = fromMaybe [] (metaTextList "optdepends" (cmMeta m))
+
+recipeProvides :: Text -> Recipe -> [Text]
+recipeProvides arch (LegacyPkgbuild _ si) = effectiveProvides arch si
+recipeProvides _    (NativeKbuild _ m)    = fromMaybe [] (metaTextList "provides" (cmMeta m))
+
+recipeConflicts :: Text -> Recipe -> [Text]
+recipeConflicts arch (LegacyPkgbuild _ si) = effectiveConflicts arch si
+recipeConflicts _    (NativeKbuild _ m)    = fromMaybe [] (metaTextList "conflicts" (cmMeta m))
+
+recipeReplaces :: Recipe -> [Text]
+recipeReplaces (LegacyPkgbuild _ si) = siReplaces si
+recipeReplaces (NativeKbuild _ m)    = fromMaybe [] (metaTextList "replaces" (cmMeta m))
+
 recipeSources :: Recipe -> [Text]
 recipeSources (LegacyPkgbuild _ si) = siSources si
 recipeSources (NativeKbuild _ m)    = fromMaybe [] (metaTextList "sources" (cmMeta m))
+
+recipeNoExtract :: Recipe -> [Text]
+recipeNoExtract (LegacyPkgbuild _ si) = siNoExtract si
+recipeNoExtract (NativeKbuild _ m)    = fromMaybe [] (metaTextList "noextract" (cmMeta m))
 
 recipeSha256Sums :: Recipe -> [Text]
 recipeSha256Sums (LegacyPkgbuild _ _) = []

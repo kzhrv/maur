@@ -16,8 +16,9 @@ module Maur.Xdata
 
 import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum, isSpace)
-import Data.List (nub)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -31,9 +32,12 @@ import Kline.Frontend.Span (formatDiag)
 import Kline.Hooks (loadModuleFile)
 
 import Maur.SrcInfo
-  ( SrcInfo (..)
+  ( ChecksumAlgo (..)
+  , SrcInfo (..)
+  , effectiveConflicts
   , effectiveDepends
   , effectiveMakeDepends
+  , effectiveProvides
   , fullVersion
   , parseDepSpec
   , parseSrcInfo
@@ -299,15 +303,23 @@ checkDualRecipeParityMeta arch cm si mXd =
         (Just v, Just r) -> v <> "-" <> r
         (Just v, Nothing) -> v
         _ -> ""
-      siVer   = fullVersion si
-      kbArch  = fromMaybe ["x86_64"] (metaTextList "arch" m)
-      kbDeps  = map parseDepSpec (fromMaybe [] (metaTextList "depends" m))
-      kbMdeps = map parseDepSpec (fromMaybe [] (metaTextList "makedepends" m))
-      kbSrcs  = fromMaybe [] (metaTextList "sources" m)
-      kbFb    = metaText "feedback_uri" m
-      pbFb    = mXd >>= xrFeedbackUri
-      siDeps  = effectiveDepends arch si
-      siMdeps = effectiveMakeDepends arch si
+      siVer    = fullVersion si
+      kbArch   = fromMaybe ["x86_64"] (metaTextList "arch" m)
+      kbDeps   = map parseDepSpec (fromMaybe [] (metaTextList "depends" m))
+      kbMdeps  = map parseDepSpec (fromMaybe [] (metaTextList "makedepends" m))
+      kbOdeps  = fromMaybe [] (metaTextList "optdepends" m)
+      kbProvs  = fromMaybe [] (metaTextList "provides" m)
+      kbConfs  = fromMaybe [] (metaTextList "conflicts" m)
+      kbSrcs   = fromMaybe [] (metaTextList "sources" m)
+      kbShas   = fromMaybe [] (metaTextList "sha256sums" m)
+      kbFb     = metaText "feedback_uri" m
+      pbFb     = mXd >>= xrFeedbackUri
+      siDeps   = effectiveDepends arch si
+      siMdeps  = effectiveMakeDepends arch si
+      siProvs  = effectiveProvides arch si
+      siConfs  = effectiveConflicts arch si
+      siOdeps  = siOptDepends si
+      siShas   = fromMaybe [] (Map.lookup ChkSha256 (siChecksums si))
   in [ "dual-recipe drift: KBUILD.kl version (" <> kbVer <> ") /= .SRCINFO (" <> siVer <> ")"
      | not (T.null kbVer) && kbVer /= siVer
      ]
@@ -315,13 +327,25 @@ checkDualRecipeParityMeta arch cm si mXd =
         | not (null (siArch si)) && kbArch /= siArch si
         ]
      ++ [ "dual-recipe drift: KBUILD.kl depends differ from .SRCINFO"
-        | nub kbDeps /= nub siDeps
+        | Set.fromList kbDeps /= Set.fromList siDeps
         ]
      ++ [ "dual-recipe drift: KBUILD.kl makedepends differ from .SRCINFO"
-        | nub kbMdeps /= nub siMdeps
+        | Set.fromList kbMdeps /= Set.fromList siMdeps
+        ]
+     ++ [ "dual-recipe drift: KBUILD.kl optdepends differ from .SRCINFO"
+        | Set.fromList kbOdeps /= Set.fromList siOdeps
+        ]
+     ++ [ "dual-recipe drift: KBUILD.kl provides differ from .SRCINFO"
+        | Set.fromList kbProvs /= Set.fromList siProvs
+        ]
+     ++ [ "dual-recipe drift: KBUILD.kl conflicts differ from .SRCINFO"
+        | Set.fromList kbConfs /= Set.fromList siConfs
         ]
      ++ [ "dual-recipe drift: KBUILD.kl sources differ from .SRCINFO"
         | not (null kbSrcs) && not (null (siSources si)) && kbSrcs /= siSources si
+        ]
+     ++ [ "dual-recipe drift: KBUILD.kl sha256sums differ from .SRCINFO"
+        | not (null kbShas) && not (null siShas) && kbShas /= siShas
         ]
      ++ [ "dual-recipe drift: KBUILD.kl feedback_uri (" <> fromMaybe "(none)" kbFb <> ") /= PKGBUILD xdata (" <> fromMaybe "(none)" pbFb <> ")"
         | kbFb /= pbFb && (kbFb /= Nothing || pbFb /= Nothing)

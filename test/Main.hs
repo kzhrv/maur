@@ -228,6 +228,7 @@ import Maur.Tangled
   )
 import Maur.Xdata
   ( XdataResult (..)
+  , checkDualRecipeParityMeta
   , parsePkgbuildXdata
   , upsertKbuildFeedbackMeta
   , upsertPkgbuildFeedbackXdata
@@ -1289,7 +1290,11 @@ testP3KbuildAndCompletions = do
       outArc = tmp </> "decl-pkg-1.0.0-1-any.pkg.tar.zst"
   createDirectoryIfMissing True recDir
   createDirectoryIfMissing True (pkgDir </> "usr" </> "bin")
+  createDirectoryIfMissing True (pkgDir </> "opt" </> "decl-pkg")
   writeFile (pkgDir </> "usr" </> "bin" </> "decl-tool") "#!/bin/sh\necho ok\n"
+  writeFile (pkgDir </> "opt" </> "decl-pkg" </> "sandbox-helper") "#!/bin/sh\n"
+  setFileMode (pkgDir </> "opt" </> "decl-pkg" </> "sandbox-helper") 0o4755
+  writeFile (pkgDir </> "opt" </> "decl-pkg" </> "bridge\x2192runtime.ndjson") "{}\n"
   writeFile (recDir </> "KBUILD.kl") $ unlines
     [ "meta {"
     , "  name        = \"decl-pkg\""
@@ -1300,8 +1305,16 @@ testP3KbuildAndCompletions = do
     , "  arch        = [\"any\"]"
     , "  license     = [\"Apache-2.0\"]"
     , "  depends     = [\"sh\"]"
-    , "  sources     = [\"https://example.com/decl-1.0.0.tar.gz\"]"
-    , "  sha256sums  = [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"]"
+    , "  optdepends  = [\"libnotify: desktop notifications\"]"
+    , "  provides    = [\"decl-virtual=1.0.0\"]"
+    , "  conflicts   = [\"decl-virtual\"]"
+    , "  replaces    = [\"decl-old\"]"
+    , "  sources     = [\"https://example.com/decl-1.0.0.tar.gz\", \"raw.zip::https://example.com/raw.zip\"]"
+    , "  noextract   = [\"raw.zip\"]"
+    , "  sha256sums  = ["
+    , "    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\","
+    , "    \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
+    , "  ]"
     , "}"
     , "entry build {"
     , "  echo building-decl"
@@ -1313,11 +1326,12 @@ testP3KbuildAndCompletions = do
 
   rec <- either (error . T.unpack) id <$> loadRecipeDir recDir
   let autoPrepPlan = renderPlan (autoPrepareProg recDir rec)
-  rAutoPrep <- assertTrue "autoPrepareProg generates curl + sealed memfd sha256sum + bsdtar extract"
+  rAutoPrep <- assertTrue "autoPrepareProg generates curl + sealed memfd sha256sum + bsdtar extract (respecting noextract)"
     ( T.isInfixOf "exec curl -fsSL" autoPrepPlan
         && T.isInfixOf "fd.heredoc 0" autoPrepPlan
         && T.isInfixOf "exec sha256sum -c --status -" autoPrepPlan
-        && T.isInfixOf "exec bsdtar -C" autoPrepPlan
+        && T.isInfixOf "decl-1.0.0.tar.gz" autoPrepPlan
+        && not (T.isInfixOf "-xf " (snd (T.breakOn "raw.zip" autoPrepPlan)))
     )
     (T.unpack autoPrepPlan)
 
@@ -1339,13 +1353,13 @@ testP3KbuildAndCompletions = do
     (0, ["building-decl", "checking-decl"], 0, ["building-decl"])
     (rc1, T.lines (simStdout os1), rc2, T.lines (simStdout os2))
 
-  -- 4. renderPkgInfo + live packArchiveProg validated with real pacman -Qpi!
+  -- 4. renderPkgInfo + live packArchiveProg validated with real pacman -Qpi + Checkpoint 2 .MTREE SUID inspection + Unicode filenames!
   let pkgInfoTxt = renderPkgInfo "x86_64" "Test Packager" 1700000000 1234 rec
   writeFile (pkgDir </> ".PKGINFO") (T.unpack pkgInfoTxt)
   hFlush stdout
   hFlush stderr
   packPid <- forkProcess $ do
-    rc <- runPosix [] (packArchiveProg pkgDir ["usr"] outArc)
+    rc <- runPosix [] (packArchiveProg pkgDir ["opt", "usr"] outArc)
     exitImmediately (if rc == 0 then ExitSuccess else ExitFailure rc)
   mPackStat <- getProcessStatus True False packPid
   let packRc :: Int
@@ -1353,14 +1367,63 @@ testP3KbuildAndCompletions = do
         Just (Exited ExitSuccess) -> 0
         _                         -> 1
   (pacEc, pacOut, _) <- readProcessWithExitCode "pacman" ["-Qpi", outArc] ""
-  rPack <- assertTrue "renderPkgInfo + packArchiveProg builds a pacman-verified .pkg.tar.zst without fakeroot"
+  (tarEc, tarOut, _) <- readProcessWithExitCode "bsdtar" ["-tf", outArc] ""
+  builtInfos <- inspectBuiltArchives [outArc]
+  let riskFlags = concatMap baiRiskFlags builtInfos
+      mtreeOk   = any (not . T.null . baiMtree) builtInfos
+  rPack <- assertTrue "renderPkgInfo + packArchiveProg builds pacman-verified .pkg.tar.zst with .MTREE, provides/conflicts/optdepends, SUID detection & Unicode paths"
     ( packRc == 0
         && pacEc == ExitSuccess
+        && tarEc == ExitSuccess
         && "decl-pkg" `isInfixOf` pacOut
         && "1.0.0-1" `isInfixOf` pacOut
         && "https://example.com/decl" `isInfixOf` pacOut
+        && "decl-virtual=1.0.0" `isInfixOf` pacOut
+        && "decl-virtual" `isInfixOf` pacOut
+        && "decl-old" `isInfixOf` pacOut
+        && "libnotify: desktop notifications" `isInfixOf` pacOut
+        && ".MTREE" `isInfixOf` tarOut
+        && "bridge\x2192runtime.ndjson" `isInfixOf` tarOut
+        && mtreeOk
+        && any (T.isInfixOf "suid/sgid (4755): /opt/decl-pkg/sandbox-helper") riskFlags
     )
-    ("packRc=" <> show packRc <> " pacOut=" <> pacOut)
+    ("packRc=" <> show packRc <> " mtreeOk=" <> show mtreeOk <> " riskFlags=" <> show riskFlags <> " pacOut=" <> pacOut)
+
+  -- 4b. Dual-recipe parity checks provides, conflicts, optdepends, and sha256sums
+  rDualExt <- case rec of
+    NativeKbuild _ cm -> do
+      let matchingSi = either (error . T.unpack) id $ parseSrcInfo $ T.unlines
+            [ "pkgbase = decl-pkg"
+            , "\tpkgver = 1.0.0"
+            , "\tpkgrel = 1"
+            , "\tarch = any"
+            , "\tdepends = sh"
+            , "\toptdepends = libnotify: desktop notifications"
+            , "\tprovides = decl-virtual=1.0.0"
+            , "\tconflicts = decl-virtual"
+            , "\tsource = https://example.com/decl-1.0.0.tar.gz"
+            , "\tsource = raw.zip::https://example.com/raw.zip"
+            , "\tsha256sums = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            , "\tsha256sums = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            , "pkgname = decl-pkg"
+            ]
+          driftedSi = matchingSi
+            { siProvides  = ["decl-virtual=0.9.0"]
+            , siConflicts = []
+            , siOptDepends = []
+            , siChecksums = Map.singleton ChkSha256 ["deadbeef", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+            }
+          wOk    = checkDualRecipeParityMeta "x86_64" cm matchingSi Nothing
+          wDrift = checkDualRecipeParityMeta "x86_64" cm driftedSi Nothing
+      assertTrue "checkDualRecipeParityMeta enforces provides, conflicts, optdepends, and sha256sums parity"
+        ( null wOk
+            && any (T.isInfixOf "provides") wDrift
+            && any (T.isInfixOf "conflicts") wDrift
+            && any (T.isInfixOf "optdepends") wDrift
+            && any (T.isInfixOf "sha256sums") wDrift
+        )
+        ("wOk=" <> show wOk <> " wDrift=" <> show wDrift)
+    _ -> pure (Fail "expected NativeKbuild" "")
 
   -- 5. Shell completions & CLI routes for pack / completions
   rComp <- assertEq "Maur.Completions and CLI pack/completions routes"
@@ -1378,7 +1441,7 @@ testP3KbuildAndCompletions = do
     )
 
   removeDirectoryRecursive tmp
-  pure [rSrcs, rAutoPrep, rEntryCheck, rPack, rComp]
+  pure [rSrcs, rAutoPrep, rEntryCheck, rPack, rDualExt, rComp]
 
 -- ---------------------------------------------------------------------------
 -- 13. Hardened Review, Crypto, TOCTOU Snapshots, Native External Reviewers & 3-Tier Prompt
