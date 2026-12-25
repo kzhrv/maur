@@ -122,25 +122,47 @@ and/or
 .B PKGBUILD
 .I xdata ).
 .TP
-.BI init " [<name>] [--here] [--kbuild-only|--pkgbuild-only] [--knot <h>] [--local-only] [--no-feedback]"
+.BI init " [<name>] [--here] [--aur] [--github[=<o/r>]] [--no-tangled] [--kbuild-only|--pkgbuild-only] [--knot <h>] [--local-only] [--no-feedback]"
 Initialize a package Git repository (scaffolding both
 .B KBUILD.kl
 and
 .BR PKGBUILD + .SRCINFO
-by default), optionally creating the Tangled repository and canonical feedback issue.
+by default), optionally creating the Tangled repository and canonical feedback issue,
+wiring an AUR SSH remote
+.RB ( \-\-aur ),
+and/or creating/wiring a GitHub mirror remote
+.RB ( \-\-github ).
 .TP
 .BI pull " [<ref>] [dest]"
 Fast-forward pull with
 .B .SRCINFO
 freshness and dual-recipe parity warnings, or clone push-ready with acting-user bare shorthand.
 .TP
-.BI push " [--create] [--dir <d>] [--regen-srcinfo] [--no-check]"
-Verify
-.B kline check KBUILD.kl ,
+.BI push " [--to <r,...>|--only <r>] [--tags] [--status] [--dry-run] [--create] [--dir <d>] [--regen-srcinfo] [--no-check]"
+Run all-or-nothing pre-push verification across all configured forge remotes
+(Tangled, GitHub, and AUR SSH, excluding
+.IR upstream ):
+.B kline check --bounded KBUILD.kl ,
 .B .SRCINFO
 freshness, dual-recipe parity,
 .I feedback_uri
-authority, and clean git status before pushing to the origin knot.
+Tangled DID authority, clean git status, and
+.B aurweb
+tree gates (SSH transport, flat tree, blobs <= 250 KiB, allowed dotfiles, matching
+.IR pkgbase ).
+Pushes
+.I HEAD:<branch>
+to Tangled/GitHub (with optional
+.BR \-\-tags )
+and
+.I HEAD:master
+to AUR (skipping tags, which
+.B aurweb
+rejects).
+.B \-\-status
+prints multi-forge sync state and AUR gate readiness;
+.B \-\-dry-run
+verifies all gates and prints the push plan without pushing;
 .B \-\-regen-srcinfo
 writes
 .B .SRCINFO

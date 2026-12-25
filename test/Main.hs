@@ -60,6 +60,16 @@ import Maur.Config
   , withAutoOptPaths
   )
 import Maur.Crypto (encodeBase64, sha256Hex)
+import Maur.Forge
+  ( ForgeKind (..)
+  , GitRemote (..)
+  , classifyRemoteUrl
+  , forgePushRefspec
+  , forgeSupportsTags
+  , parseGitLsTree
+  , selectPushRemotes
+  , validateAurTreeEntries
+  )
 import Maur.Graph
   ( BuildPlan (..)
   , DepEnv (..)
@@ -3189,6 +3199,168 @@ testKlineConstraintIntegration inSandbox = do
   pure [rVerifyBoxes, rFdLockGuard, rUnboundedPkgList, rSemDiff, rPidIsolation, rSeccompDeny]
 
 -- ---------------------------------------------------------------------------
+-- 21. Phase 1 Multi-Forge Maintainer Sync (Tangled / GitHub / AUR SSH)
+
+testMultiForgeSync :: IO [TestResult]
+testMultiForgeSync = do
+  -- 1. Remote URL classification, refspecs, tag policy, and default selection (excluding upstream!)
+  let rOrigin   = GitRemote "origin"   "https://knot1.tangled.sh/did:plc:repo1"          (classifyRemoteUrl (Just "knot1.tangled.sh") "https://knot1.tangled.sh/did:plc:repo1")
+      rGithub   = GitRemote "github"   "https://github.com/alice/demo.git"               (classifyRemoteUrl (Just "knot1.tangled.sh") "https://github.com/alice/demo.git")
+      rAurSsh   = GitRemote "aur"      "ssh://aur@aur.archlinux.org/demo.git"            (classifyRemoteUrl (Just "knot1.tangled.sh") "ssh://aur@aur.archlinux.org/demo.git")
+      rAurScp   = classifyRemoteUrl Nothing "aur@aur.archlinux.org:demo.git"
+      rAurHttps = classifyRemoteUrl Nothing "https://aur.archlinux.org/demo.git"
+      rGhSsh    = classifyRemoteUrl Nothing "git@github.com:alice/demo.git"
+      rUpstream = GitRemote "upstream" "https://github.com/foreign/demo.git"             (classifyRemoteUrl Nothing "https://github.com/foreign/demo.git")
+      rBare     = GitRemote "backup"   "/tmp/bare.git"                                   (classifyRemoteUrl Nothing "/tmp/bare.git")
+      allRems   = [rAurSsh, rUpstream, rBare, rGithub, rOrigin]
+  rClassify <- assertEq "Maur.Forge classifies Tangled/GitHub/AUR URLs, refspecs, tag support, and excludes upstream from default push"
+    ( ForgeTangled (Just "did:plc:repo1")
+    , ForgeGithub "alice" "demo"
+    , ForgeAur "demo" True
+    , ForgeAur "demo" True
+    , ForgeAur "demo" False
+    , ForgeGithub "alice" "demo"
+    , ("HEAD:main", "HEAD:main", "HEAD:master", True, True, False)
+    , Right ["origin", "github", "aur"]
+    , Right ["aur"]
+    , Right ["origin", "github"]
+    , True
+    )
+    ( grKind rOrigin
+    , grKind rGithub
+    , grKind rAurSsh
+    , rAurScp
+    , rAurHttps
+    , rGhSsh
+    , ( forgePushRefspec (grKind rOrigin) "main"
+      , forgePushRefspec (grKind rGithub) "main"
+      , forgePushRefspec (grKind rAurSsh) "main"
+      , forgeSupportsTags (grKind rOrigin)
+      , forgeSupportsTags (grKind rGithub)
+      , forgeSupportsTags (grKind rAurSsh)
+      )
+    , map grName <$> selectPushRemotes [] allRems
+    , map grName <$> selectPushRemotes ["aur"] allRems
+    , map grName <$> selectPushRemotes ["tangled", "github"] allRems
+    , either (const True) (const False) (selectPushRemotes ["nonexistent"] allRems)
+    )
+
+  -- 2. AUR (aurweb) pure tree policy checks (flat tree, <=250 KiB blobs, dotfiles, pkgbase)
+  let okTree = parseGitLsTree $ T.unlines
+        [ "100644 blob aaa 120\t.SRCINFO"
+        , "100644 blob bbb 64\t.gitignore"
+        , "100644 blob ccc 90\t.nvchecker.toml"
+        , "100644 blob ddd 4500\tKBUILD.kl"
+        , "100644 blob eee 2100\tPKGBUILD"
+        ]
+      badTree = parseGitLsTree $ T.unlines
+        [ "100644 blob aaa 120\t.SRCINFO"
+        , "100644 blob bbb 40\t.secret"
+        , "100644 blob ccc 300000\tbig.bin"
+        , "100644 blob ddd 50\tsrc/Main.hs"
+        ]
+      siOk  = either (error . T.unpack) id $ parseSrcInfo "pkgbase = demo\npkgname = demo\n"
+      siBad = either (error . T.unpack) id $ parseSrcInfo "pkgbase = other\npkgname = other\n"
+      errsOk  = validateAurTreeEntries "demo" (Just siOk) okTree
+      errsBad = validateAurTreeEntries "demo" (Just siBad) badTree
+  rAurTree <- assertEq "validateAurTreeEntries accepts flat dual-recipe trees and rejects subdirs, >250KiB blobs, bad dotfiles, missing PKGBUILD & pkgbase mismatch"
+    ( []
+    , True, True, True, True, True
+    )
+    ( errsOk
+    , any (T.isInfixOf "requires PKGBUILD") errsBad
+    , any (T.isInfixOf "pkgbase mismatch") errsBad
+    , any (T.isInfixOf "forbids subdirectories") errsBad
+    , any (T.isInfixOf "250 KiB") errsBad
+    , any (T.isInfixOf "hidden file") errsBad
+    )
+
+  -- 3. Multi-forge CLI flag parsing
+  rCli <- assertEq "CLI parses multi-forge init (--aur/--github/--no-tangled) and push (--to/--only/--tags/--dry-run/--status)"
+    ( Right (ActInit defaultInitOpts { ioName = Just "mf", ioLocalOnly = True, ioNoTangled = True, ioAur = True, ioGithub = True, ioGithubRepo = Just "alice/mf" })
+    , True -- --aur + --kbuild-only rejected
+    , Right (ActPush defaultPushOpts { poTargets = ["tangled", "aur"], poTags = True, poDryRun = True })
+    , Right (ActPush defaultPushOpts { poTargets = ["github"], poStatus = True })
+    )
+    ( parseCliArgs ["init", "mf", "--local-only", "--no-tangled", "--aur", "--github=alice/mf"]
+    , either (const True) (const False) (parseCliArgs ["init", "mf", "--aur", "--kbuild-only"])
+    , parseCliArgs ["push", "--to=tangled,aur", "--tags", "--dry-run"]
+    , parseCliArgs ["push", "--only", "github", "--status"]
+    )
+
+  -- 4. Live end-to-end multi-forge init, --status, --dry-run, and all-or-nothing AUR gate atomicity!
+  p <- getProcessID
+  let tmp = "/tmp/maur-multiforge-" <> show p
+  createDirectoryIfMissing True tmp
+  maurBin <- findMaurBin
+  baseEnv <- filter (\(k, _) -> k /= "XDG_CONFIG_HOME" && k /= "XDG_CACHE_HOME" && k /= "XDG_STATE_HOME") <$> getEnvironment
+  let runMaurIn dir args = do
+        let cp = (proc maurBin args)
+              { cwd = Just dir
+              , env = Just ([ ("XDG_CONFIG_HOME", tmp </> "cfg")
+                            , ("XDG_CACHE_HOME", tmp </> "cache")
+                            , ("XDG_STATE_HOME", tmp </> "state")
+                            , ("GIT_AUTHOR_NAME", "tester")
+                            , ("GIT_AUTHOR_EMAIL", "t@t")
+                            , ("GIT_COMMITTER_NAME", "tester")
+                            , ("GIT_COMMITTER_EMAIL", "t@t")
+                            ] ++ baseEnv)
+              }
+        readCreateProcessWithExitCode cp ""
+      runGitIn dir args = do
+        let cp = (proc "git" (["-C", dir] ++ args))
+              { env = Just ([ ("GIT_AUTHOR_NAME", "tester")
+                            , ("GIT_AUTHOR_EMAIL", "t@t")
+                            , ("GIT_COMMITTER_NAME", "tester")
+                            , ("GIT_COMMITTER_EMAIL", "t@t")
+                            ] ++ baseEnv)
+              }
+        readCreateProcessWithExitCode cp ""
+
+  (ecInit, _, _) <- runMaurIn tmp ["init", "mf-pkg", "--local-only", "--aur", "--github=alice/mf-pkg"]
+  let pkgDir  = tmp </> "mf-pkg"
+      bareDir = tmp </> "origin-bare.git"
+  createDirectoryIfMissing True bareDir
+  _ <- runGitIn bareDir ["init", "-q", "--bare", "-b", "main"]
+  _ <- runGitIn pkgDir  ["remote", "add", "origin", bareDir]
+  _ <- runGitIn pkgDir  ["add", "KBUILD.kl", "PKGBUILD", ".SRCINFO"]
+  _ <- runGitIn pkgDir  ["commit", "-q", "-m", "init"]
+
+  -- 4a. --status reports all 3 remotes and passing aurweb gates
+  (ecStOk, outStOk, _) <- runMaurIn pkgDir ["push", "--status"]
+  -- 4b. --dry-run --tags plans origin (HEAD:main + --tags), github (HEAD:main + --tags), aur (HEAD:master, tags skipped)
+  (ecDryOk, outDryOk, _) <- runMaurIn pkgDir ["push", "--dry-run", "--tags"]
+
+  -- 4c. Commit a subdirectory -> AUR gate MUST fail BEFORE pushing to origin (all-or-nothing atomicity!)
+  createDirectoryIfMissing True (pkgDir </> "sub")
+  writeFile (pkgDir </> "sub" </> "nested.txt") "nope\n"
+  _ <- runGitIn pkgDir ["add", "sub/nested.txt"]
+  _ <- runGitIn pkgDir ["commit", "-q", "-m", "add subdir"]
+  (ecAtomFail, _, errAtomFail) <- runMaurIn pkgDir ["push"]
+  (_, bareRefsAfterFail, _)    <- runGitIn bareDir ["for-each-ref", "refs/heads"]
+
+  -- 4d. Narrowing to --only origin skips AUR gate and succeeds!
+  (ecOnlyOrigin, _, _)         <- runMaurIn pkgDir ["push", "--only", "origin"]
+  (_, bareRefsAfterOrigin, _)  <- runGitIn bareDir ["for-each-ref", "refs/heads"]
+
+  rLive <- assertEq "live multi-forge init/--status/--dry-run and all-or-nothing AUR gate atomicity before pushing origin"
+    ( ExitSuccess
+    , ExitSuccess, True, True
+    , ExitSuccess, True, True
+    , True, True, ""
+    , ExitSuccess, True
+    )
+    ( ecInit
+    , ecStOk, "aur [aur] -> master" `isInfixOf` outStOk, "aurweb gates: ok" `isInfixOf` outStOk
+    , ecDryOk, "github [github]: git push github HEAD:main + --tags" `isInfixOf` outDryOk, "aur [aur]: git push aur HEAD:master (tags skipped on AUR)" `isInfixOf` outDryOk
+    , ecAtomFail /= ExitSuccess, "forbids subdirectories" `isInfixOf` errAtomFail, bareRefsAfterFail
+    , ecOnlyOrigin, "refs/heads/main" `isInfixOf` bareRefsAfterOrigin
+    )
+
+  removeDirectoryRecursive tmp
+  pure [rClassify, rAurTree, rCli, rLive]
+
+-- ---------------------------------------------------------------------------
 -- Main
 
 main :: IO ()
@@ -3215,6 +3387,7 @@ main = do
     , testPhase2TangledIntegration
     , testPhase3And4SocialAndPublishing
     , testKlineConstraintIntegration inSandbox
+    , testMultiForgeSync
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]

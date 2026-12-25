@@ -13,7 +13,7 @@ import Data.ByteString qualified as BS
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, nub, partition, sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -21,7 +21,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Numeric (showFFloat)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getCurrentDirectory, listDirectory)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, findExecutable, getCurrentDirectory, listDirectory)
 import System.Environment (getArgs, getEnvironment, lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath (takeFileName, (</>))
@@ -79,6 +79,20 @@ import Maur.Config
   , renderColorMode
   , renderReviewArtifactMode
   , withAutoOptPaths
+  )
+import Maur.Forge
+  ( ForgeKind (..)
+  , GitRemote (..)
+  , SyncState (..)
+  , checkRemoteSyncState
+  , discoverGitRemotes
+  , forgeKindLabel
+  , forgePushRefspec
+  , forgeSupportsTags
+  , forgeTargetBranch
+  , remoteTangledDid
+  , selectPushRemotes
+  , validateAurPushRemote
   )
 import Maur.Graph
   ( BuildPlan (..)
@@ -278,11 +292,11 @@ usage = unlines
   , "  maur vote [--dedup] <ref>            Explicitly star a Tangled repository on your PDS"
   , "  maur unvote <ref>                    Remove all star records for a Tangled repo on your PDS"
   , "  maur feedback [list|post|setup] ...  Inspect, post to, or set up canonical Tangled feedback threads"
-  , "  maur init [<name>] [--here] [--kbuild-only|--pkgbuild-only] [--local-only] [--no-feedback]"
-  , "                                       Initialize dual KBUILD.kl + PKGBUILD package repo on Tangled"
+  , "  maur init [<name>] [--here] [--aur] [--github[=<o/r>]] [--no-tangled] [--kbuild-only|--pkgbuild-only] [--local-only]"
+  , "                                       Initialize dual KBUILD.kl + PKGBUILD package repo (Tangled / GitHub / AUR)"
   , "  maur pull [<ref>] [dest]             Fast-forward pull with hygiene checks or clone push-ready"
-  , "  maur push [--create] [--dir <d>] [--regen-srcinfo] [--no-check]"
-  , "                                       Verify KBUILD.kl/.SRCINFO/parity/feedback_uri and git push"
+  , "  maur push [--to <r,...>|--only <r>] [--tags] [--status] [--dry-run] [--create] [--regen-srcinfo] [--no-check]"
+  , "                                       Verify KBUILD.kl/.SRCINFO/parity/aurweb gates and sync-push across all forges"
   , "  maur review [flags] <ref>            Inspect/diff (hiding .SRCINFO), run configured reviewers, and approve"
   , "  maur review --list                   List reviewed package commit watermarks"
   , "  maur review --history [-p] [--plan] [--builds] <pkg>"
@@ -2600,12 +2614,19 @@ runAuthSetupGitAction cfg = do
   (ecTop, topOut, _) <- readProcessWithExitCode "git" ["-C", cwdDir, "rev-parse", "--show-toplevel"] ""
   when (ecTop /= ExitSuccess) (die "auth setup-git must be run inside a git repository")
   let repoRoot = T.unpack (T.strip (T.pack topOut))
-  (ecUrl, urlOut, errUrl) <- readProcessWithExitCode "git" ["-C", repoRoot, "remote", "get-url", "origin"] ""
-  when (ecUrl /= ExitSuccess) (die ("no 'origin' remote found: " <> T.strip (T.pack errUrl)))
-  let originUrl = T.strip (T.pack urlOut)
+  remotes <- discoverGitRemotes (Just (cfgTangledKnot cfg)) repoRoot
+  let tangledRemotes = [r | r <- remotes, ForgeTangled _ <- [grKind r]]
+      pickedUrl = case [grUrl r | r <- tangledRemotes, grName r == "origin"]
+                    ++ map grUrl tangledRemotes
+                    ++ [grUrl r | r <- remotes, grName r == "origin"] of
+        (u : _) -> Just u
+        []      -> Nothing
+  originUrl <- case pickedUrl of
+    Just u | not (T.null u) -> pure u
+    _ -> die "no Tangled or 'origin' remote found"
   knotHost <- case extractHostFromUrl originUrl of
     Just h | not (T.null h) -> pure h
-    _ -> die ("cannot extract HTTPS knot host from origin URL: " <> originUrl)
+    _ -> die ("cannot extract HTTPS knot host from remote URL: " <> originUrl)
   wireGitCredentialHelper cfg repoRoot knotHost
   TIO.putStrLn ("==> Wired `!" <> cfgTangledHelper cfg <> " git-credential` for " <> knotHost <> " in " <> T.pack repoRoot)
 
@@ -2624,7 +2645,7 @@ runInitAction cfg opts = do
     when (ec /= ExitSuccess) (die ("git init failed: " <> T.strip (T.pack err)))
 
   let desc = fromMaybe ("Arch Linux package for " <> pkgName) (ioDescription opts)
-  mFeedbackUri <- if ioLocalOnly opts
+  mFeedbackUri <- if ioLocalOnly opts || ioNoTangled opts
     then pure Nothing
     else do
       created <- tangledRepoCreate cfg pkgName (ioKnot opts) "main" (Just desc) (ioPrivate opts) >>= either dieTangled pure
@@ -2649,6 +2670,38 @@ runInitAction cfg opts = do
             Left err -> do
               TIO.hPutStrLn stderr ("maur: warning: feedback setup skipped (" <> renderTangledError err <> "); run `maur feedback setup` later.")
               pure Nothing
+
+  when (ioAur opts) $ do
+    let aurUrl = "ssh://aur@aur.archlinux.org/" <> pkgName <> ".git"
+    _ <- readProcessWithExitCode "git" ["-C", targetDir, "remote", "remove", "aur"] ""
+    (ecAur, _, errAur) <- readProcessWithExitCode "git" ["-C", targetDir, "remote", "add", "aur", T.unpack aurUrl] ""
+    when (ecAur /= ExitSuccess) (die ("git remote add aur failed: " <> T.strip (T.pack errAur)))
+    TIO.putStrLn ("  -> aur = " <> aurUrl <> " (aurweb creates on first HEAD:master push)")
+
+  when (ioGithub opts) $ do
+    ghUrl <- case (ioLocalOnly opts, ioGithubRepo opts) of
+      (True, Just slug) -> pure ("https://github.com/" <> slug <> ".git")
+      (True, Nothing)   -> die "init: --github with --local-only requires --github=<owner>/<repo>"
+      (False, mSlug) -> do
+        mGh <- findExecutable "gh"
+        case mGh of
+          Nothing -> die "init: --github requires `gh` CLI on PATH (or use --local-only --github=<owner>/<repo>)"
+          Just ghBin -> do
+            let targetRepo = fromMaybe pkgName mSlug
+                visFlag    = if ioPrivate opts then "--private" else "--public"
+            (ecGh, outGh, errGh) <- readProcessWithExitCode ghBin
+              ["repo", "create", T.unpack targetRepo, visFlag, "--description", T.unpack desc] ""
+            when (ecGh /= ExitSuccess) $
+              die ("gh repo create failed: " <> T.strip (T.pack errGh))
+            let rawUrl = T.strip (T.pack outGh)
+            pure $
+              if "https://github.com/" `T.isPrefixOf` rawUrl
+                then (if ".git" `T.isSuffixOf` rawUrl then rawUrl else rawUrl <> ".git")
+                else "https://github.com/" <> targetRepo <> ".git"
+    _ <- readProcessWithExitCode "git" ["-C", targetDir, "remote", "remove", "github"] ""
+    (ecGhAdd, _, errGhAdd) <- readProcessWithExitCode "git" ["-C", targetDir, "remote", "add", "github", T.unpack ghUrl] ""
+    when (ecGhAdd /= ExitSuccess) (die ("git remote add github failed: " <> T.strip (T.pack errGhAdd)))
+    TIO.putStrLn ("  -> github = " <> ghUrl)
 
   let writeKbuild   = not (ioPkgbuildOnly opts)
       writePkgbuild = not (ioKbuildOnly opts)
@@ -2712,6 +2765,13 @@ checkStaleSrcInfoWarn cfg dir = do
       when (T.strip (T.pack freshOut) /= T.strip diskSi) $
         TIO.hPutStrLn stderr "maur: warning: .SRCINFO is out of date with PKGBUILD (run `maur push --regen-srcinfo` and commit)."
 
+renderSyncState :: SyncState -> Text
+renderSyncState SyncEqual          = "synced"
+renderSyncState (SyncAhead n)      = "ahead +" <> T.pack (show n)
+renderSyncState (SyncBehind n)     = "behind -" <> T.pack (show n)
+renderSyncState (SyncDiverged a b) = "diverged +" <> T.pack (show a) <> "/-" <> T.pack (show b)
+renderSyncState SyncUnpushed       = "unpushed"
+
 runPushAction :: MaurConfig -> PushOpts -> IO ()
 runPushAction cfg opts = do
   cwdDir <- getCurrentDirectory
@@ -2733,26 +2793,62 @@ runPushAction cfg opts = do
     TIO.putStrLn ("==> Regenerated " <> T.pack (pkgDir </> ".SRCINFO"))
     dieCode 2 "refusing to push with newly regenerated .SRCINFO; review and `git commit .SRCINFO` before pushing."
 
-  -- 2. Optional --create when no origin remote exists yet
-  (ecRem, remOut, _) <- readProcessWithExitCode "git" ["-C", repoRoot, "remote", "get-url", "origin"] ""
-  originUrl <- case ecRem of
-    ExitSuccess -> pure (T.strip (T.pack remOut))
-    ExitFailure _
-      | poCreate opts -> do
-          let slug = T.pack (takeFileName repoRoot)
-          (_, brOut, _) <- readProcessWithExitCode "git" ["-C", repoRoot, "branch", "--show-current"] ""
-          let branch = let b = T.strip (T.pack brOut) in if T.null b then "main" else b
-          created <- tangledRepoCreate cfg slug (poKnot opts) branch Nothing (poPrivate opts) >>= either dieTangled pure
-          let url = tcrGitUrl created
-          (ecAdd, _, errAdd) <- readProcessWithExitCode "git" ["-C", repoRoot, "remote", "add", "origin", T.unpack url] ""
-          when (ecAdd /= ExitSuccess) (die ("git remote add origin failed: " <> T.strip (T.pack errAdd)))
-          wireGitCredentialHelper cfg repoRoot (tcrKnotHost created)
-          TIO.putStrLn ("==> Created Tangled repo " <> tcrRepoDid created <> " and added origin " <> url)
-          pure url
-      | otherwise ->
-          die "no 'origin' remote configured (pass `--create` or run `maur init`)."
+  (_, curBrOut, _) <- readProcessWithExitCode "git" ["-C", repoRoot, "branch", "--show-current"] ""
+  let curBr = T.strip (T.pack curBrOut)
 
-  -- 3. Pre-push hygiene gates (unless --no-check)
+  -- 2. Discover configured remotes across Tangled / GitHub / AUR (+ optional --create)
+  remotes0 <- discoverGitRemotes (Just (cfgTangledKnot cfg)) repoRoot
+  let hasOrigin = any (\r -> grName r == "origin") remotes0
+  remotes <- if not hasOrigin && poCreate opts
+    then do
+      let slug   = T.pack (takeFileName repoRoot)
+          branch = if T.null curBr then "main" else curBr
+      created <- tangledRepoCreate cfg slug (poKnot opts) branch Nothing (poPrivate opts) >>= either dieTangled pure
+      let url = tcrGitUrl created
+      (ecAdd, _, errAdd) <- readProcessWithExitCode "git" ["-C", repoRoot, "remote", "add", "origin", T.unpack url] ""
+      when (ecAdd /= ExitSuccess) (die ("git remote add origin failed: " <> T.strip (T.pack errAdd)))
+      wireGitCredentialHelper cfg repoRoot (tcrKnotHost created)
+      TIO.putStrLn ("==> Created Tangled repo " <> tcrRepoDid created <> " and added origin " <> url)
+      discoverGitRemotes (Just (cfgTangledKnot cfg)) repoRoot
+    else pure remotes0
+
+  -- 2b. --status: display multi-forge sync status & AUR gate readiness without pushing
+  when (poStatus opts) $ do
+    (_, shaOut, _) <- readProcessWithExitCode "git" ["-C", repoRoot, "rev-parse", "--short", "HEAD"] ""
+    (_, stOut, _)  <- readProcessWithExitCode "git" ["-C", repoRoot, "status", "--porcelain"] ""
+    let shaTxt   = T.strip (T.pack shaOut)
+        dirtyTxt = if T.null (T.strip (T.pack stOut)) then "clean" else "dirty"
+        selectedNames = either (const []) (map grName) (selectPushRemotes (poTargets opts) remotes)
+    TIO.putStrLn ("HEAD   : " <> (if T.null curBr then "(detached)" else curBr) <> " @ " <> shaTxt <> " (" <> dirtyTxt <> ")")
+    siMaybe <- do
+      let siP = pkgDir </> ".SRCINFO"
+      ex <- doesFileExist siP
+      if ex
+        then either (const Nothing) Just . parseSrcInfo . TE.decodeUtf8Lenient <$> BS.readFile siP
+        else pure Nothing
+    if null remotes
+      then TIO.putStrLn "Remotes: (none configured)"
+      else forM_ remotes $ \r -> do
+        st <- checkRemoteSyncState repoRoot r curBr
+        let tgtBr   = forgeTargetBranch (grKind r) curBr
+            active  = if grName r `elem` selectedNames then "*" else " "
+            lbl     = forgeKindLabel (grKind r)
+        TIO.putStrLn ("  " <> active <> " " <> grName r <> " [" <> lbl <> "] -> " <> tgtBr <> " (" <> renderSyncState st <> ")  " <> grUrl r)
+        case grKind r of
+          ForgeAur {} -> do
+            aurErrs <- validateAurPushRemote repoRoot r siMaybe
+            if null aurErrs
+              then TIO.putStrLn "      aurweb gates: ok"
+              else TIO.putStrLn ("      aurweb gates: FAIL — " <> T.intercalate "; " aurErrs)
+          _ -> pure ()
+    exitWith ExitSuccess
+
+  when (null remotes) $
+    die "no git remotes configured (pass `--create` or run `maur init`)."
+
+  targets <- either die pure (selectPushRemotes (poTargets opts) remotes)
+
+  -- 3. All-or-nothing pre-push hygiene gates across ALL targeted forges (unless --no-check)
   when (not (poNoCheck opts)) $ do
     let kbPath = pkgDir </> "KBUILD.kl"
         pbPath = pkgDir </> "PKGBUILD"
@@ -2782,15 +2878,20 @@ runPushAction cfg opts = do
       else pure Nothing
 
     -- 3b. Validate .SRCINFO exists and matches fresh `makepkg --printsrcinfo`
-    when hasPb $ do
-      when (not hasSi) $
-        die "pre-push check failed: PKGBUILD exists without .SRCINFO (run `maur push --regen-srcinfo`, commit, and retry)."
-      let cp = (proc (T.unpack (cfgMakepkgBin cfg)) ["--printsrcinfo"]) { cwd = Just pkgDir }
-      (ecSi, freshOut, errSi) <- readCreateProcessWithExitCode cp ""
-      when (ecSi /= ExitSuccess) (die ("makepkg --printsrcinfo check failed: " <> T.strip (T.pack errSi)))
-      diskSi <- TE.decodeUtf8Lenient <$> BS.readFile siPath
-      when (T.strip (T.pack freshOut) /= T.strip diskSi) $
-        die "pre-push check failed: .SRCINFO is stale compared to PKGBUILD (run `maur push --regen-srcinfo`, commit, and retry)."
+    mParsedSi <- if hasPb
+      then do
+        when (not hasSi) $
+          die "pre-push check failed: PKGBUILD exists without .SRCINFO (run `maur push --regen-srcinfo`, commit, and retry)."
+        let cp = (proc (T.unpack (cfgMakepkgBin cfg)) ["--printsrcinfo"]) { cwd = Just pkgDir }
+        (ecSi, freshOut, errSi) <- readCreateProcessWithExitCode cp ""
+        when (ecSi /= ExitSuccess) (die ("makepkg --printsrcinfo check failed: " <> T.strip (T.pack errSi)))
+        diskSi <- TE.decodeUtf8Lenient <$> BS.readFile siPath
+        when (T.strip (T.pack freshOut) /= T.strip diskSi) $
+          die "pre-push check failed: .SRCINFO is stale compared to PKGBUILD (run `maur push --regen-srcinfo`, commit, and retry)."
+        case parseSrcInfo diskSi of
+          Left err -> die ("pre-push .SRCINFO parse failed: " <> err)
+          Right si -> pure (Just si)
+      else pure Nothing
 
     -- 3c. Cross-recipe parity check when both KBUILD.kl and PKGBUILD exist
     pWarns <- checkLocalDualRecipeParity (cfgArch cfg) pkgDir
@@ -2798,34 +2899,78 @@ runPushAction cfg opts = do
       forM_ pWarns (\w -> TIO.hPutStrLn stderr ("maur: " <> w))
       die "pre-push check failed: dual-recipe parity drift detected between KBUILD.kl and PKGBUILD/.SRCINFO (pass --no-check to override)."
 
-    -- 3d. Feedback URI authority validation against origin repo DID (if origin is did:plc:...)
-    let mOriginDid = case T.breakOn "/did:" originUrl of
-          (_, rest) | not (T.null rest) -> Just (T.takeWhile (/= '/') (T.drop 1 rest))
-          _ -> Nothing
+    -- 3d. Feedback URI authority validation against configured Tangled repo DID
+    let tangledDids = mapMaybe remoteTangledDid targets ++ mapMaybe remoteTangledDid remotes
+        mTangledDid = case tangledDids of
+          (d : _) -> Just d
+          []      -> Nothing
     pbFbUri <- if hasPb
       then xrFeedbackUri . parsePkgbuildXdata . TE.decodeUtf8Lenient <$> BS.readFile pbPath
       else pure Nothing
     let kbFbUri = mKbMod >>= fst . readKbuildFeedbackMeta
         fbUris  = nub [u | Just u <- [kbFbUri, pbFbUri]]
-    case mOriginDid of
-      Just originDid ->
+    case mTangledDid of
+      Just repoDid ->
         forM_ fbUris $ \u ->
-          when (not (("at://" <> originDid <> "/org.tangled.track.ticket/") `T.isPrefixOf` u)) $
-            dieCode 6 ("pre-push check failed: feedback_uri " <> u <> " does not belong to origin repository " <> originDid)
+          when (not (("at://" <> repoDid <> "/org.tangled.track.ticket/") `T.isPrefixOf` u)) $
+            dieCode 6 ("pre-push check failed: feedback_uri " <> u <> " does not belong to Tangled repository " <> repoDid)
       Nothing -> pure ()
 
-    -- 3e. Require clean committed working tree for recipe files
+    -- 3e. Require clean committed working tree
     (ecSt, stOut, _) <- readProcessWithExitCode "git" ["-C", repoRoot, "status", "--porcelain"] ""
     when (ecSt == ExitSuccess && not (T.null (T.strip (T.pack stOut)))) $
       die "pre-push check failed: working tree has uncommitted changes (commit your changes or pass --no-check)."
 
-  -- 4. Push via git (using configured !maur-tangled git-credential)
-  (_, curBrOut, _) <- readProcessWithExitCode "git" ["-C", repoRoot, "branch", "--show-current"] ""
-  let curBr = T.strip (T.pack curBrOut)
-      pushArgs = if T.null curBr then ["push", "origin"] else ["push", "-u", "origin", T.unpack curBr]
-  TIO.putStrLn ("==> Pushing " <> (if T.null curBr then "HEAD" else curBr) <> " -> " <> originUrl)
-  (_, _, _, ph) <- createProcess (proc "git" (["-C", repoRoot] ++ pushArgs))
-  ecPush <- waitForProcess ph
-  case ecPush of
-    ExitSuccess   -> TIO.putStrLn "==> Push complete."
-    ExitFailure c -> exitInt c
+    -- 3f. AUR (aurweb) tree & transport gates for every targeted AUR remote (before pushing anywhere!)
+    aurErrors <- concat <$> forM targets (\r ->
+      case grKind r of
+        ForgeAur {} -> do
+          errs <- validateAurPushRemote repoRoot r mParsedSi
+          pure (map (\e -> grName r <> ": " <> e) errs)
+        _ -> pure [])
+    when (not (null aurErrors)) $ do
+      forM_ aurErrors (\e -> TIO.hPutStrLn stderr ("maur: pre-push AUR check: " <> e))
+      die "pre-push check failed: AUR (aurweb) policy violation (fix errors, narrow with --only <remote>, or pass --no-check)."
+
+  -- 4. Dry-run preview or execute synchronized push across all targeted forges
+  if poDryRun opts
+    then do
+      TIO.putStrLn "==> [dry-run] Pre-push checks passed. Push plan:"
+      forM_ targets $ \r -> do
+        let refspec = forgePushRefspec (grKind r) curBr
+            lbl     = forgeKindLabel (grKind r)
+            tagNote =
+              if not (poTags opts)
+                then ""
+                else if forgeSupportsTags (grKind r)
+                  then " + --tags"
+                  else " (tags skipped on AUR)"
+        TIO.putStrLn ("  -> " <> grName r <> " [" <> lbl <> "]: git push " <> grName r <> " " <> refspec <> tagNote <> "  (" <> grUrl r <> ")")
+    else do
+      forM_ targets $ \r -> do
+        let refspec  = forgePushRefspec (grKind r) curBr
+            lbl      = forgeKindLabel (grKind r)
+            setUpstr = grName r == "origin" && not (T.null curBr) && case grKind r of ForgeAur {} -> False; _ -> True
+            pushArgs = ["push"] ++ ["-u" | setUpstr] ++ [T.unpack (grName r), T.unpack refspec]
+        TIO.putStrLn ("==> Pushing " <> refspec <> " -> " <> grName r <> " [" <> lbl <> "] (" <> grUrl r <> ")")
+        (_, _, _, ph) <- createProcess (proc "git" (["-C", repoRoot] ++ pushArgs))
+        ecPush <- waitForProcess ph
+        case ecPush of
+          ExitSuccess -> pure ()
+          ExitFailure c -> do
+            TIO.hPutStrLn stderr ("maur: push failed on remote '" <> grName r <> "' [" <> lbl <> "]")
+            exitInt c
+        when (poTags opts) $
+          if forgeSupportsTags (grKind r)
+            then do
+              TIO.putStrLn ("  -> Pushing tags -> " <> grName r <> " [" <> lbl <> "]")
+              (_, _, _, phT) <- createProcess (proc "git" ["-C", repoRoot, "push", T.unpack (grName r), "--tags"])
+              ecTag <- waitForProcess phT
+              case ecTag of
+                ExitSuccess   -> pure ()
+                ExitFailure c -> do
+                  TIO.hPutStrLn stderr ("maur: tag push failed on remote '" <> grName r <> "' [" <> lbl <> "]")
+                  exitInt c
+            else
+              TIO.putStrLn ("  -> Skipping --tags on " <> grName r <> " [aur] (aurweb rejects refs/tags/*).")
+      TIO.putStrLn ("==> Push complete (" <> T.intercalate ", " (map grName targets) <> ").")

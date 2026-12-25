@@ -106,6 +106,10 @@ data InitOpts = InitOpts
   , ioKnot         :: !(Maybe Text)
   , ioLocalOnly    :: !Bool
   , ioNoFeedback   :: !Bool
+  , ioNoTangled    :: !Bool
+  , ioAur          :: !Bool
+  , ioGithub       :: !Bool
+  , ioGithubRepo   :: !(Maybe Text)
   , ioPrivate      :: !Bool
   , ioDescription  :: !(Maybe Text)
   , ioCommon       :: !CommonFlags
@@ -121,6 +125,10 @@ defaultInitOpts = InitOpts
   , ioKnot         = Nothing
   , ioLocalOnly    = False
   , ioNoFeedback   = False
+  , ioNoTangled    = False
+  , ioAur          = False
+  , ioGithub       = False
+  , ioGithubRepo   = Nothing
   , ioPrivate      = False
   , ioDescription  = Nothing
   , ioCommon       = defaultCommonFlags
@@ -134,6 +142,10 @@ data PushOpts = PushOpts
   , poNoCheck      :: !Bool
   , poPrivate      :: !Bool
   , poKnot         :: !(Maybe Text)
+  , poTargets      :: ![Text]
+  , poTags         :: !Bool
+  , poDryRun       :: !Bool
+  , poStatus       :: !Bool
   , poCommon       :: !CommonFlags
   }
   deriving (Eq, Show)
@@ -146,6 +158,10 @@ defaultPushOpts = PushOpts
   , poNoCheck      = False
   , poPrivate      = False
   , poKnot         = Nothing
+  , poTargets      = []
+  , poTags         = False
+  , poDryRun       = False
+  , poStatus       = False
   , poCommon       = defaultCommonFlags
   }
 
@@ -519,18 +535,26 @@ parseInitArgs :: InitOpts -> [String] -> Either Text CliAction
 parseInitArgs opts []
   | ioKbuildOnly opts && ioPkgbuildOnly opts =
       Left "init: --kbuild-only and --pkgbuild-only are mutually exclusive"
+  | ioKbuildOnly opts && ioAur opts =
+      Left "init: --aur requires PKGBUILD + .SRCINFO (incompatible with --kbuild-only)"
   | otherwise = Right (ActInit opts)
 parseInitArgs opts ("--here" : xs)           = parseInitArgs opts { ioHere = True } xs
 parseInitArgs opts ("--kbuild-only" : xs)    = parseInitArgs opts { ioKbuildOnly = True } xs
 parseInitArgs opts ("--pkgbuild-only" : xs)  = parseInitArgs opts { ioPkgbuildOnly = True } xs
 parseInitArgs opts ("--local-only" : xs)     = parseInitArgs opts { ioLocalOnly = True } xs
 parseInitArgs opts ("--no-feedback" : xs)    = parseInitArgs opts { ioNoFeedback = True } xs
+parseInitArgs opts ("--no-tangled" : xs)     = parseInitArgs opts { ioNoTangled = True } xs
+parseInitArgs opts ("--aur" : xs)            = parseInitArgs opts { ioAur = True } xs
+parseInitArgs opts ("--github" : xs)         = parseInitArgs opts { ioGithub = True } xs
+parseInitArgs opts ("--github-repo" : r : xs)= parseInitArgs opts { ioGithub = True, ioGithubRepo = Just (T.pack r) } xs
 parseInitArgs opts ("--private" : xs)        = parseInitArgs opts { ioPrivate = True } xs
 parseInitArgs opts ("--knot" : k : xs)       = parseInitArgs opts { ioKnot = Just (T.pack k) } xs
 parseInitArgs opts ("--description" : d : xs)= parseInitArgs opts { ioDescription = Just (T.pack d) } xs
 parseInitArgs opts ("--account" : a : xs)    = parseInitArgs opts { ioCommon = (ioCommon opts) { cfAccount = Just (T.pack a) } } xs
 parseInitArgs opts ("--user" : a : xs)       = parseInitArgs opts { ioCommon = (ioCommon opts) { cfAccount = Just (T.pack a) } } xs
 parseInitArgs opts (arg : xs)
+  | Just r <- stripPrefix "--github=" arg      = parseInitArgs opts { ioGithub = True, ioGithubRepo = Just (T.pack r) } xs
+  | Just r <- stripPrefix "--github-repo=" arg = parseInitArgs opts { ioGithub = True, ioGithubRepo = Just (T.pack r) } xs
   | Just k <- stripPrefix "--knot=" arg        = parseInitArgs opts { ioKnot = Just (T.pack k) } xs
   | Just d <- stripPrefix "--description=" arg = parseInitArgs opts { ioDescription = Just (T.pack d) } xs
   | Just a <- stripPrefix "--account=" arg     = parseInitArgs opts { ioCommon = (ioCommon opts) { cfAccount = Just (T.pack a) } } xs
@@ -548,17 +572,29 @@ parsePullArgs raw = do
     [ref, dest] -> Right (ActPull fl (Just ref) (Just (T.unpack dest)))
     _           -> Left "pull expects: maur pull [<ref>] [dest]"
 
+splitCsvTargets :: String -> [Text]
+splitCsvTargets = filter (not . T.null) . map T.strip . T.splitOn "," . T.pack
+
 parsePushArgs :: PushOpts -> [String] -> Either Text CliAction
 parsePushArgs opts [] = Right (ActPush opts)
 parsePushArgs opts ("--create" : xs)        = parsePushArgs opts { poCreate = True } xs
 parsePushArgs opts ("--regen-srcinfo" : xs) = parsePushArgs opts { poRegenSrcInfo = True } xs
 parsePushArgs opts ("--no-check" : xs)      = parsePushArgs opts { poNoCheck = True } xs
 parsePushArgs opts ("--private" : xs)       = parsePushArgs opts { poPrivate = True } xs
+parsePushArgs opts ("--tags" : xs)          = parsePushArgs opts { poTags = True } xs
+parsePushArgs opts ("--dry-run" : xs)       = parsePushArgs opts { poDryRun = True } xs
+parsePushArgs opts ("--status" : xs)        = parsePushArgs opts { poStatus = True } xs
+parsePushArgs opts ("--to" : t : xs)        = parsePushArgs opts { poTargets = poTargets opts ++ splitCsvTargets t } xs
+parsePushArgs opts ("--only" : t : xs)      = parsePushArgs opts { poTargets = poTargets opts ++ splitCsvTargets t } xs
+parsePushArgs opts ("--remote" : t : xs)    = parsePushArgs opts { poTargets = poTargets opts ++ splitCsvTargets t } xs
 parsePushArgs opts ("--dir" : d : xs)       = parsePushArgs opts { poDir = Just (T.pack d) } xs
 parsePushArgs opts ("--knot" : k : xs)      = parsePushArgs opts { poKnot = Just (T.pack k) } xs
 parsePushArgs opts ("--account" : a : xs)   = parsePushArgs opts { poCommon = (poCommon opts) { cfAccount = Just (T.pack a) } } xs
 parsePushArgs opts ("--user" : a : xs)      = parsePushArgs opts { poCommon = (poCommon opts) { cfAccount = Just (T.pack a) } } xs
 parsePushArgs opts (arg : xs)
+  | Just t <- stripPrefix "--to=" arg      = parsePushArgs opts { poTargets = poTargets opts ++ splitCsvTargets t } xs
+  | Just t <- stripPrefix "--only=" arg    = parsePushArgs opts { poTargets = poTargets opts ++ splitCsvTargets t } xs
+  | Just t <- stripPrefix "--remote=" arg  = parsePushArgs opts { poTargets = poTargets opts ++ splitCsvTargets t } xs
   | Just d <- stripPrefix "--dir=" arg     = parsePushArgs opts { poDir = Just (T.pack d) } xs
   | Just k <- stripPrefix "--knot=" arg    = parsePushArgs opts { poKnot = Just (T.pack k) } xs
   | Just a <- stripPrefix "--account=" arg = parsePushArgs opts { poCommon = (poCommon opts) { cfAccount = Just (T.pack a) } } xs

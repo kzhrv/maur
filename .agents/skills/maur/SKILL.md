@@ -94,10 +94,12 @@ rm -rf "$TMP"
 
 ---
 
-## 5. Publishing & Maintaining Packages on Tangled (+ GitHub Mirror)
+## 5. Publishing & Maintaining Packages Across Tangled, GitHub & AUR
 
 - Default knot is `knot1.tangled.sh`; `maur auth setup-git` wires `!maur-tangled git-credential` (with an empty `helper =` reset so global `credential.helper=store` never caches expired 240 s JWTs).
-- **`maur push` pushes to `origin`** and enforces: clean committed working tree, `KBUILD.kl` static `Verify` + boundedness, `.SRCINFO` freshness (for `PKGBUILD`), dual-recipe parity, and `feedback_uri` repo-DID authority.
+- **`maur push` synchronizes all configured forge remotes by default** (`origin`, plus any `tangled`, `github`, and `aur` remotes, automatically excluding `upstream`). Narrow with `--only <remote>` or `--to <r1,r2>`, inspect with `--status` / `--dry-run`, and sync release tags with `--tags` (skipped on AUR, since `aurweb` rejects `refs/tags/*`).
+- **All-or-nothing pre-push gates** run before any remote is pushed: clean committed working tree, `KBUILD.kl` static `Verify` + boundedness, `.SRCINFO` freshness (for `PKGBUILD`), dual-recipe parity (version, arch, depends, makedepends, optdepends, provides, conflicts, sources, sha256sums, feedback_uri), `feedback_uri` Tangled DID authority, and **`aurweb` policy gates** when targeting AUR (SSH transport, `PKGBUILD`+`.SRCINFO`, matching `pkgbase`, flat tree with no subdirectories, blobs <= 250 KiB, allowed dotfiles only; always pushes `HEAD:master`).
+- **Scaffold multi-forge repos:** `maur init <pkg> [--aur] [--github[=<owner>/<repo>]] [--no-tangled] [--local-only]`.
 - **Publish an existing repo (Tangled `origin` + optional GitHub `github` mirror):**
   ```sh
   # Optional: squash private dev history to one "initial commit", keeping local backup:

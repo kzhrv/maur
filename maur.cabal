@@ -53,6 +53,7 @@ library
     Maur.Recipe
     Maur.Aur
     Maur.Tangled
+    Maur.Forge
     Maur.Bindings
     Maur.Pacman
     Maur.Graph
