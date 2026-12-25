@@ -22,6 +22,8 @@ meta {
   kline_tag   = "v0.2.0"
   kline_rev   = "e5f09ff3305eb35f44baefe3e9e7dab613eba7f2"
   sources     = ["git+https://tangled.org/kzhrv.tngl.sh/kline#commit=e5f09ff3305eb35f44baefe3e9e7dab613eba7f2"]
+  feedback_title = "package-feedback"
+  feedback_uri = "at://did:plc:u2ab75tpytaknnm657abtfxd/org.tangled.track.ticket/1"
 }
 
 entry prepare {
