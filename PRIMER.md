@@ -90,12 +90,15 @@ maur clean
 Before building anything—either an AUR package or a local directory—you can inspect metadata **statically (without running shell code)** and inspect the exact `kline` continuation assembly that will run:
 
 ```sh
-# Static metadata inspection (works on both PKGBUILD/.SRCINFO and KBUILD.kl)
+# Static metadata inspection (local dir, AUR, Tangled, or GitHub — zero execution)
 maur inspect .
-maur inspect ~/.cache/maur/packages/yay
+maur inspect aur/bb-desktop-bin
+maur inspect kzhrv.tngl.sh/kline
+maur inspect gh:kzhrv/kline
 
 # Emit canonical executable multi-entry plan.kl and statically verify it with kline
 maur plan yay | kline check --bounded -
+maur plan gh:kzhrv/kline | kline check --bounded -
 
 # Extract a single step's static capability manifest via kline's Verify backend
 maur plan yay | kline verify --entry=build -
@@ -390,7 +393,7 @@ While `maur` works seamlessly on every existing AUR `PKGBUILD`, you can also aut
 
 #### Minimal `KBUILD.kl` (Automatic Fetch/Verify/Extract + `maur pack`)
 
-When `KBUILD.kl` declares `meta.sources` and `meta.sha256sums` without a manual `entry prepare`, `maur` synthesizes `prepare` automatically (HTTP `curl` + sealed `memfd` `sha256sum` + `bsdtar` extract + `git+` checkout into `.kbuild/src`):
+When `KBUILD.kl` declares `meta.sources` and `meta.sha256sums` without a manual `entry prepare`, `maur` synthesizes `download` (online `curl`), `verify` (offline sealed `memfd` `sha256sum`), and `extract` (offline `bsdtar` / symlink respecting optional `noextract`) into `.kbuild/src`. `meta { ... }` also supports `optdepends`, `provides`, `conflicts`, `replaces`, `noextract`, `feedback_uri`, and `feedback_title`:
 
 ```text
 meta {
@@ -403,6 +406,7 @@ meta {
   license     = ["Apache-2.0"]
   depends     = ["glibc"]
   makedepends = ["gcc"]
+  provides    = ["hello-tool=1.0.0"]
   sources     = ["https://example.org/hello-tool-1.0.0.tar.gz"]
   sha256sums  = ["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]
 }
@@ -418,7 +422,7 @@ entry build {
   run cc -O2 -o hello main.c
   run install -Dm755 hello "$PKGDIR/usr/bin/hello"
 
-  # Generates .PKGINFO from static meta and packs root-owned .pkg.tar.zst
+  # Generates .PKGINFO + .MTREE (UTF-8-safe) from static meta and packs root-owned .pkg.tar.zst
   maur pack $WORK $PKGDIR
 }
 
@@ -432,18 +436,94 @@ entry check {
 
 `maur`'s own repository ships a complete two-stage [KBUILD.kl](KBUILD.kl) using `kline`'s in-process `fs.*` primitives (`fs.mkdir`, `fs.is_dir`, `fs.write ... atomic=true`) and parameterized `def` helpers (`def gen_comp $shell $dir $file { ... }`) with zero `/bin/sh` wrappers:
 1. `entry prepare` (online `prepareSandbox`): fetches the pinned `kline` `v0.2.0` commit from Tangled and atomically writes offline `.kbuild/cabal.project` + `.kbuild/cabal.config` via `fs.write ... atomic=true`.
-2. `entry build` (strictly offline `buildSandbox`): runs `cabal build --offline`, stages binary + docs + manpage + bash/zsh/fish completions (via parameterized `def gen_comp`), atomically writes `.PKGINFO`, and packs a root-owned `maur-0.1.0.0-1-x86_64.pkg.tar.zst` via `bsdtar --uid 0 --gid 0 | zstd`.
+2. `entry build` (strictly offline `buildSandbox`): runs `cabal build --offline`, stages binary + docs + manpage + bash/zsh/fish completions (via parameterized `def gen_comp`), atomically writes `.PKGINFO` (reading `PACKAGER` from env with fallback `"Unknown Packager"`), sets `env.unset LC_ALL` + `LANG=C` + `LC_CTYPE=C.UTF-8` + `LC_COLLATE=C` (preserving Unicode filenames cleanly), emits `.MTREE` (enabling Checkpoint 2 SUID/artifact diffing), and packs a root-owned `maur-0.1.0.0-1-x86_64.pkg.tar.zst` via `bsdtar --uid 0 --gid 0 | zstd`.
 3. `entry check` (offline `buildSandbox`): runs `cabal test --offline` automatically (unless `--no-check`).
+
+> **Tip for binary/AppImage packages:** avoid executing untrusted upstream `--appimage-extract` stubs at build time — compute the Type-2 SquashFS offset from `readelf -h` (`e_shoff + e_shentsize * e_shnum`) and extract directly with `unsquashfs -q -n -o $OFFSET` inside strictly offline `entry build`.
 
 Try the full local workflow right inside the `maur` repo:
 
 ```sh
 maur inspect .                                 # static metadata summary
-maur plan --sandbox-rx=~/.ghcup . | kline check -
+maur plan --sandbox-rx=~/.ghcup . | kline check --bounded -
 maur shell --sandbox-rx=~/.ghcup . build       # poke around the exact offline sandbox
 maur build --sandbox-rx=~/.ghcup --step .      # step interactively through prepare/build/check
 maur build --sandbox-rx=~/.ghcup --install .   # build & install via sudo pacman -U
 ```
+
+---
+
+### Level 8: Multi-Forge Discovery, Provenance & Synchronized Publishing (AUR, Tangled & GitHub)
+
+`maur` treats **AUR (`aurweb`)**, **Tangled (`ATProto` + `knot`)**, and **GitHub** on equal footing for both consumers and maintainers.
+
+#### Consumer Workflows Across All Three Forges
+
+```sh
+# Zero-execution remote inspection (no cloning, no shell execution — works anonymously):
+maur inspect aur/bb-desktop-bin
+maur inspect kzhrv.tngl.sh/kline
+maur inspect gh:kzhrv/kline
+maur inspect github/kzhrv/aur-diff-check
+maur inspect https://github.com/kzhrv/kline@v0.2.0
+
+# Search across forges (or enable sources = ["aur", "tangled", "github"] in config.kl):
+maur search --aur     bb-desktop
+maur search --tangled kline                    # requires `maur auth login <handle>`
+maur search --github  kline                    # code search with GH_TOKEN/gh; repo search anonymously
+
+# Plan, clone, build, or install from any forge:
+maur plan gh:kzhrv/kline | kline check --bounded -
+maur -G   kzhrv.tngl.sh/kline
+maur -S   kzhrv.tngl.sh/kline
+maur -S   gh:kzhrv/aur-diff-check
+
+# Cross-forge canonical feedback (follows feedback_uri from KBUILD.kl or PKGBUILD xdata):
+maur feedback list kzhrv.tngl.sh/kline
+maur feedback list aur/bb-desktop-bin
+maur feedback list gh:kzhrv/kline
+```
+
+#### Permanent Provenance & Anti-Takeover Protection (`bindings.json`)
+
+When you install from Tangled or GitHub, `maur` records permanent provenance in `$XDG_STATE_HOME/maur/bindings.json` (only after `pacman -U` exits `0`) and in `ledger.git`:
+- **Tangled:** immutable `repo_did`, `owner_did`, and `knot_host` (verified two-sided against ATProto PLC/PDS).
+- **GitHub:** immutable numeric `github_repo_id` and `github_owner_id` (detects repository swaps and ownership transfers even if `owner/repo` keeps the same URL).
+- Any owner/repo ID change or provider switch is flagged as `provenance_drift` / `provider_switch`, forcing manual `TierDefaultNo` review even when an external reviewer reports high confidence.
+
+```sh
+maur sources list                              # show bound Tangled/GitHub packages & commits
+maur sources verify                            # re-check DIDs, repo_id/owner_id & updates live
+maur sources prune                             # remove bindings for packages uninstalled via pacman -R
+maur checkupdates --tangled                    # check updates for bound Tangled packages
+maur checkupdates --github                     # check updates & provenance drift for bound GitHub packages
+```
+
+#### Maintainer Workflows: Dual Recipes & Synchronized `maur push`
+
+A package repository can ship `KBUILD.kl` alone, `PKGBUILD`+`.SRCINFO` alone, or **both together** (for flat AUR + Tangled repos). `maur` validates dual-recipe parity across `version`, `arch`, `depends`, `makedepends`, `optdepends`, `provides`, `conflicts`, `sources`, `sha256sums`, and `feedback_uri`.
+
+```sh
+# Scaffold a multi-forge package repository:
+maur init my-pkg --aur --github                # Tangled origin + GitHub mirror + AUR SSH remote
+maur init my-pkg --local-only --aur --github=alice/my-pkg
+
+# Check sync state across all configured remotes + aurweb tree readiness:
+maur push --status
+
+# Run all pre-push checks and preview the exact refspecs without pushing:
+maur push --dry-run --tags
+
+# Sync-push to ALL configured forge remotes (origin, github, aur; excludes `upstream`):
+maur push
+maur push --tags                               # pushes tags to Tangled + GitHub; skips tags on AUR
+maur push --only aur                           # target one remote or forge kind (tangled, github, aur)
+maur push --regen-srcinfo                      # regenerates .SRCINFO and refuses push until committed
+```
+
+Before touching any remote, `maur push` enforces **all-or-nothing gates**:
+1. Clean git working tree, `kline check --bounded` + `Verify` on `KBUILD.kl`, fresh `.SRCINFO` matching `makepkg --printsrcinfo`, zero dual-recipe parity drift, and `feedback_uri` repo-DID authority against the Tangled remote.
+2. When targeting an `aur` remote: SSH transport (`ssh://aur@aur.archlinux.org/<pkg>.git`), root `PKGBUILD` + `.SRCINFO`, matching `pkgbase`, flat tree (zero subdirectories), blobs ≤ 250 KiB, allowed dotfiles only (`.SRCINFO`, `.gitignore`, `.nvchecker.toml`), always pushing `HEAD:master` and never pushing `refs/tags/*`.
 
 ---
 
@@ -454,12 +534,15 @@ maur build --sandbox-rx=~/.ghcup --install .   # build & install via sudo pacman
 | Module | Role |
 |---|---|
 | [Maur.Config](src/Maur/Config.hs) | Pure static `config.kl` / `caps/*.kl` loader, precedence merge, `SandboxPolicy` |
-| [Maur.SrcInfo](src/Maur/SrcInfo.hs) / [Maur.Recipe](src/Maur/Recipe.hs) | Static `.SRCINFO` parser + unified `LegacyPkgbuild` / `NativeKbuild` recipe model |
-| [Maur.Aur](src/Maur/Aur.hs) / [Maur.Vcs](src/Maur/Vcs.hs) | AUR RPC v5 client + `--devel` `git ls-remote` floating VCS prober |
-| [Maur.Pacman](src/Maur/Pacman.hs) / [Maur.Graph](src/Maur/Graph.hs) | `pacman` / `vercmp` queries, topological AUR dependency solver, dependency `/opt/*` derivation |
+| [Maur.Source](src/Maur/Source.hs) / [Maur.Bindings](src/Maur/Bindings.hs) | Unified `SourceId` / `TargetRef` grammar (`aur/`, Tangled DID/handle, `gh:`/`github/`/`https://github.com/`) and atomic `bindings.json` provenance store |
+| [Maur.SrcInfo](src/Maur/SrcInfo.hs) / [Maur.Recipe](src/Maur/Recipe.hs) / [Maur.Xdata](src/Maur/Xdata.hs) | Static `.SRCINFO` parser, unified `LegacyPkgbuild` / `NativeKbuild` model, lexical `PKGBUILD` `xdata`, dual-recipe parity verifier |
+| [Maur.Aur](src/Maur/Aur.hs) / [Maur.Vcs](src/Maur/Vcs.hs) | AUR RPC v5 client, zero-exec `cgit` remote recipe inspection, `--devel` `git ls-remote` floating VCS prober |
+| [Maur.Tangled](src/Maur/Tangled.hs) / [Maur.Github](src/Maur/Github.hs) | Tangled ATProto/knot bridge (`maur-tangled`) and pure-Haskell GitHub REST/raw consumer (`repo_id`/`owner_id` provenance, code/repo search) |
+| [Maur.Forge](src/Maur/Forge.hs) | Multi-forge remote classifier (`ForgeTangled`/`ForgeGithub`/`ForgeAur`), `aurweb` tree policy gates, refspec/tag planner & sync status |
+| [Maur.Pacman](src/Maur/Pacman.hs) / [Maur.Graph](src/Maur/Graph.hs) | `pacman` / `vercmp` queries, unified multi-forge topological dependency solver, dependency `/opt/*` derivation |
 | [Maur.Sandbox](src/Maur/Sandbox.hs) | Polymorphic `kline` `Prefix` sandboxes (`fetch`, `prepare`, `build`, `package`, `tidy`, `pack`) with `pivot_root`, `pid_ns` + private `/proc`, Landlock & composable `seccomp_deny` |
-| [Maur.Kbuild](src/Maur/Kbuild.hs) / [Maur.Pipeline](src/Maur/Pipeline.hs) | `KBUILD.kl` `autoPrepareProg`, `packArchiveProg`, and full stage pipelines |
-| [Maur.Plan](src/Maur/Plan.hs) / [Maur.Crypto](src/Maur/Crypto.hs) | Canonical `plan.kl` compiler, `PKGBUILD` step splitter, `Kline.Backend.Verify`-backed `bsCaps` & semantic `plan_delta`, `kline`-backed SHA-256, `diagnoseStepFailure`, `--step` + delegation to `Kline.Repl` (`runRepl` / `runStep`), `.MTREE` risk analysis |
+| [Maur.Kbuild](src/Maur/Kbuild.hs) / [Maur.Pipeline](src/Maur/Pipeline.hs) | `KBUILD.kl` `autoPrepareProg`, UTF-8-safe `.MTREE` + `.pkg.tar.zst` `packArchiveProg`, and full stage pipelines |
+| [Maur.Plan](src/Maur/Plan.hs) / [Maur.Crypto](src/Maur/Crypto.hs) | Canonical `plan.kl` compiler, `PKGBUILD` step splitter, `Kline.Backend.Verify`-backed `bsCaps` & semantic `plan_delta`, `kline`-backed SHA-256, `diagnoseStepFailure`, `--step` + delegation to `Kline.Repl`, `.MTREE` risk analysis |
 | [Maur.Review](src/Maur/Review.hs) / [Maur.Ledger](src/Maur/Ledger.hs) | Hardened batch diff review, TOCTOU verification, external reviewers, 2-checkpoint `ledger.git` |
 | [Maur.Cli](src/Maur/Cli.hs) / [Maur.Completions](src/Maur/Completions.hs) | Pure CLI parser (subcommands + pacman flags) and bash/zsh/fish completion generator |
 
@@ -468,25 +551,39 @@ maur build --sandbox-rx=~/.ghcup --install .   # build & install via sudo pacman
 | Path | Contents |
 |---|---|
 | `$XDG_CONFIG_HOME/maur/config.kl` | Pure static `meta { ... }` user configuration |
-| `$XDG_CACHE_HOME/maur/packages/<base>` | Cached AUR git clones & build working directories |
-| `$XDG_STATE_HOME/maur/caps/<base>.kl` | Per-package persisted capability overrides (manual or from `--step`) |
-| `$XDG_STATE_HOME/maur/reviewed/<base>` | Mutable approved commit watermarks (cleared by `maur review --reset`) |
-| `$XDG_STATE_HOME/maur/ledger.git` | Approve-only bare 2-checkpoint ledger (`pkg/<base>`, `builds/<base>`, `anchor/<base>`) |
-| `$XDG_STATE_HOME/maur/vcs/<base>` | Persisted upstream commit SHAs for `--devel` packages |
+| `$XDG_CACHE_HOME/maur/packages/<base>` | Cached classic AUR git clones & build working directories |
+| `$XDG_CACHE_HOME/maur/packages/{tangled,github}/` | Shared read-only git clones for Tangled and GitHub repositories |
+| `$XDG_CACHE_HOME/maur/work/<sourceKey>` | Zero-TOCTOU materialized `git archive` build worktrees for Tangled/GitHub |
+| `$XDG_STATE_HOME/maur/bindings.json` | Installed Tangled (`did:plc:...`) & GitHub (`repo_id`/`owner_id`) provenance bindings |
+| `$XDG_STATE_HOME/maur/tangled/accounts.json` | Isolated Tangled ATProto OAuth / app-password sessions |
+| `$XDG_STATE_HOME/maur/caps/<sourceKey>.kl` | Per-package persisted capability overrides (manual or from `--step`) |
+| `$XDG_STATE_HOME/maur/reviewed/<sourceKey>` | Mutable approved commit watermarks (cleared by `maur review --reset`) |
+| `$XDG_STATE_HOME/maur/ledger.git` | Approve-only bare 2-checkpoint ledger (`pkg/<key>`, `builds/<key>`, `anchor/<key>`) |
+| `$XDG_STATE_HOME/maur/vcs/<sourceKey>` | Persisted upstream commit SHAs for `--devel` packages |
 
 ### CLI Cheatsheet
 
 ```sh
-maur                                         # official pacman -Syu + AUR upgrade
+maur                                         # official pacman -Syu + AUR/Tangled/GitHub upgrade
 maur -Syu | -Syyu | -Sua [--devel] [--dry-run]
-maur -S | install [flags] <pkg...>           # official repo + sandboxed AUR install
-maur build [--install] [--step] <pkg|dir>... # sandboxed build (add --step for interactive recovery)
-maur plan  [flags] <pkg|dir>                 # emit canonical executable plan.kl
-maur shell [--from-ledger|--from-build] <pkg|dir> [entry]
-maur review [--force-review|--since=<rev>] <pkg>
-maur review --history [-p] [--plan] [--builds] <pkg>
-maur review --window <N> <pkg> | --from-anchor <pkg> | --anchor <pkg>
-maur inspect <dir>                           # static PKGBUILD/.SRCINFO or KBUILD.kl summary
+maur -S | install [flags] <ref...>           # official repo + AUR / Tangled / GitHub install
+maur -Ss | search [--aur|--tangled|--github] <q...>
+maur -Si | info <ref...>                     # metadata & verified provenance
+maur -G  | get <ref> [dest]                  # clone AUR, Tangled, or GitHub repo locally
+maur inspect <dir|aur/<p>|tangled|github>    # zero-execution static inspection + parity check
+maur build [--install] [--step] <ref|dir>... # sandboxed build (add --step for interactive recovery)
+maur plan  [flags] <ref|dir>                 # emit canonical executable plan.kl
+maur shell [--from-ledger|--from-build] <ref|dir> [entry]
+maur review [--force-review|--since=<rev>] <ref>
+maur review --history [-p] [--plan] [--builds] <key>
+maur review --window <N> <key> | --from-anchor <key> | --anchor <key>
+maur auth login|status|switch|logout|setup-git
+maur sources list|verify|prune               # inspect/verify bindings.json provenance
+maur vote [--dedup] <ref> | unvote <ref>
+maur feedback [list|post|setup] <ref>        # cross-forge canonical feedback threads
+maur init [<name>] [--here] [--aur] [--github[=<o/r>]] [--no-tangled] [--local-only]
+maur pull [<ref>] [dest]
+maur push [--to <r,...>|--only <r>] [--tags] [--status] [--dry-run] [--regen-srcinfo]
 maur pack <recipe-dir> <staging-pkgdir> [out.pkg.tar.zst]
-maur config | checkupdates [--devel] | clean [--all] [--dry-run] | completions bash|zsh|fish
+maur config | checkupdates [--devel] [--aur|--tangled|--github] | clean [--all] [--dry-run] | completions bash|zsh|fish
 ```

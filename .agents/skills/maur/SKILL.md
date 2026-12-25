@@ -1,14 +1,15 @@
 ---
 name: maur
 description: >-
-  Operate maur (sandboxed Arch Linux AUR & Tangled package orchestrator), author
-  and validate KBUILD.kl recipes, audit diffs via ledger.git and aur-diff-check,
-  debug rootless pivot_root/Landlock/seccomp build failures, and publish/maintain
-  packages on Tangled knots. Use whenever working with maur, KBUILD.kl,
-  PKGBUILD/.SRCINFO builds, AUR/Tangled packages, or maur-tangled.
+  Operate maur (sandboxed Arch Linux AUR, Tangled & GitHub package orchestrator),
+  author and validate KBUILD.kl recipes, audit diffs via ledger.git and
+  aur-diff-check, debug rootless pivot_root/Landlock/seccomp build failures, and
+  publish/synchronize packages across Tangled, GitHub, and AUR (aurweb/SSH). Use
+  whenever working with maur, KBUILD.kl, PKGBUILD/.SRCINFO builds, AUR/Tangled/GitHub
+  packages, or maur-tangled.
 ---
 
-# `maur` — Sandboxed Arch Linux AUR & Tangled Orchestrator
+# `maur` — Sandboxed Arch Linux Multi-Forge Package Orchestrator (AUR, Tangled, GitHub)
 
 `maur` compiles both legacy AUR `PKGBUILD`/`.SRCINFO` repos and native `KBUILD.kl` recipes into verifiable, round-trippable multi-entry `kline` assemblies (`plan.kl`), executes builds inside rootless `pivot_root` + PID-1 `/proc` + Landlock + seccomp sandboxes (zero `libalpm`, zero `fakeroot`), and records approve-only 2-checkpoint attestations in `ledger.git`.
 
@@ -29,15 +30,19 @@ description: >-
 - `gh:<owner>/<repo>`, `github/<owner>/<repo>`, `https://github.com/<owner>/<repo>[//pkgdir][@ref]` — GitHub repo (zero-exec inspect, permanent `repo_id`/`owner_id` provenance in `bindings.json`, `--github` search)
 - `.` or `<local-dir>` — local `KBUILD.kl` or `PKGBUILD` directory
 
-### Anonymous vs. Authenticated Tangled Split
-- **Works anonymously (no Tangled login needed):**
+### Anonymous vs. Authenticated Commands
+- **Works anonymously (no login needed):**
   ```sh
+  maur inspect aur/bb-desktop-bin
   maur inspect kzhrv.tngl.sh/kline
-  maur plan    kzhrv.tngl.sh/kline | kline check --bounded -
-  maur feedback list kzhrv.tngl.sh/kline
+  maur inspect gh:kzhrv/kline
+  maur plan    gh:kzhrv/kline | kline check --bounded -
+  maur feedback list kzhrv.tngl.sh/kline  # also works on aur/<pkg> and gh:<owner>/<repo>
+  maur search --github kline              # repo search anonymously; code search when GH_TOKEN / gh auth is present
   maur build   kzhrv.tngl.sh/kline
   maur -S      kzhrv.tngl.sh/kline        # installs deps via pacman, builds sandboxed, installs via pacman -U
-  maur -G      kzhrv.tngl.sh/kline        # clone locally without installing
+  maur -G      gh:kzhrv/kline             # clone locally without installing
+  maur sources list | verify | prune      # verify Tangled DIDs & GitHub permanent repo_id/owner_id
   ```
 - **Requires `maur auth login <handle>` (OAuth loopback or `--password`):**
   ```sh
@@ -46,7 +51,7 @@ description: >-
   maur search --tangled <query>           # ~1-3s server-side api.tangled.org Zoekt search
   maur vote <ref> / maur unvote <ref>
   maur feedback post <ref> -m "..." / maur feedback setup
-  maur init <pkg> / maur push [--create]
+  maur init <pkg> [--aur] [--github] / maur push [--status|--dry-run|--tags|--only <r>]
   ```
 - **Classic AUR & `pacman` pass-throughs:** `maur` / `-Syu`, `-Sua --devel --dry-run`, `-S`, `-Ss`, `-Si`, `-Qm`, `-Qi`, `-Rns`, `checkupdates --devel`, `clean [--all] [--dry-run]`, `config`.
 
@@ -69,12 +74,13 @@ When an offline build fails, `maur` prints a cold-path `seccomp_unotify` capabil
 ## 4. Authoring & Validating `KBUILD.kl` Recipes
 
 ### Recipe Structure
-- Put declarative metadata in `meta { name, version, release, description, url, arch, license, depends, optdepends, makedepends, sources, sha256sums }`.
-- Split online fetch (`entry prepare`, runs in `prepareSandbox`) from strictly offline compilation (`entry build` + `entry check`, run in `buildSandbox` with `net:none` + PID-1 private `/proc` + `pivot_root` + Landlock + `SeccompHardened`).
-- Use `kline v0.2.0` in-process ops (`fs.mkdir`, `fs.is_dir`, `fs.write ... atomic=true`, parameterized `def`) instead of shelling out to coreutils.
-- Pack root-owned `.pkg.tar.zst` archives directly via `bsdtar --uid 0 --gid 0 --uname root --gname root -C $PKGDIR -cf - .PKGINFO usr` piped to `zstd` (no `fakeroot`), and expose `entry packagelist` printing the archive path.
+- Put declarative metadata in `meta { name, version, release, description, url, arch, license, depends, optdepends, makedepends, provides, conflicts, replaces, noextract, sources, sha256sums }`.
+- Split online fetch (`entry prepare` or synthesized `download` → offline `verify` → offline `extract` when `meta.sources` is set without `entry prepare`) from strictly offline compilation (`entry build` + `entry check`, run in `buildSandbox` with `net:none` + PID-1 private `/proc` + `pivot_root` + Landlock + `SeccompHardened`).
+- Use `kline v0.2.0` in-process ops (`fs.mkdir`, `fs.is_dir`, `fs.write ... atomic=true`, parameterized `def`) and read `PACKAGER = env.get PACKAGER default="Unknown Packager"` (never hardcode personal identities).
+- Before packing, unset `LC_ALL` and set `LANG=C`, `LC_CTYPE=C.UTF-8`, `LC_COLLATE=C` (so Unicode filenames like `→` archive cleanly), emit `.MTREE` via `bsdtar --format=mtree ... | gzip -c -f -n > "$PKGDIR/.MTREE"` (required for Checkpoint 2 SUID/artifact diffing), pack `.PKGINFO .MTREE <entries...>` root-owned via `bsdtar --uid 0 --gid 0 --uname root --gname root --no-fflags | zstd` (or call `maur pack`), and expose `entry packagelist`.
 
 ### Critical `KBUILD.kl` Gotchas
+- **Binary / AppImage recipes:** Never execute untrusted upstream `--appimage-extract` stubs at build time when avoidable — compute the Type-2 SquashFS offset via `readelf -h` (`e_shoff + e_shentsize * e_shnum`) and extract directly with `unsquashfs -q -n -o $OFFSET` inside strictly offline `entry build` (`makedepends = ["squashfs-tools"]`).
 - **Offline `entry check` sandbox (`MAUR_STAGE=check`):** `entry check` runs under `net:none` + `SeccompHardened` + `pivot_root` (no `/dev/pts`). Gate tests that bind loopback (`httptest.NewServer` in Go, `fd.listen_tcp`), call `unshare(2)`, open PTYs, or install nested `seccomp_unotify` when `MAUR_STAGE=check` — keep all pure/unit/property tests running!
 - **Go recipes:** Set `env.set GOFLAGS "-modcacherw"` in `entry prepare` (otherwise Go marks `.kbuild/gomodcache` `0555` read-only and breaks `rm -rf`/`maur clean`), set `GOPROXY "off"` + `GOSUMDB "off"` in `build`/`check`, and build with `-buildvcs=false -trimpath -ldflags="-s -w"`. Respect incoming `GOMODCACHE` via `env.get GOMODCACHE default="$WORK/.kbuild/gomodcache"`.
 - **Haskell / Cabal recipes:** Never hardcode `dist-newstyle/...` binary paths in test suites — locate sibling executables via `getExecutablePath`, because `KBUILD.kl` builds with `--builddir="$WORK/.kbuild/dist"`.
@@ -116,9 +122,12 @@ rm -rf "$TMP"
   maur feedback setup
   git add KBUILD.kl && git commit -m "chore: record canonical Tangled feedback_uri in KBUILD.kl"
   maur push
-  # Optional mirror: git remote add github https://github.com/<user>/<pkg>.git && git push github main
+  # Optional mirrors (all pushed together by `maur push` / `maur push --tags`):
+  # git remote add github https://github.com/<user>/<pkg>.git
+  # git remote add aur    ssh://aur@aur.archlinux.org/<pkg>.git   # flat dual-recipe repos only
+  maur push --status && maur push --tags
   ```
-- Verify live with `maur inspect <handle>/<pkg>` and `maur feedback list <handle>/<pkg>`.
+- Verify live across forges with `maur inspect <handle>/<pkg>`, `maur inspect gh:<user>/<pkg>`, `maur inspect aur/<pkg>`, and `maur feedback list <ref>`.
 
 ---
 
