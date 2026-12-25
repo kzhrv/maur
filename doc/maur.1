@@ -1,0 +1,937 @@
+.TH MAUR 1 "2026-12-22" "maur 0.1.0.0" "User Commands"
+.SH NAME
+maur \- sandboxed Arch Linux AUR package orchestrator powered by kline
+.SH SYNOPSIS
+.B maur
+.RI [ upgrade\ flags ]
+.br
+.B maur
+.IR command\  [ flags ]\ [ targets... ]
+.br
+.B maur
+.BR \-Syu | \-Syyu | \-Sua | \-S | \-Ss | \-Si | \-Q* | \-R* | \-U* | \-D* | \-F*
+.RI [ args... ]
+.SH DESCRIPTION
+.B maur
+orchestrates Arch Linux AUR package builds, upgrades, and native
+.B KBUILD.kl
+recipes on top of the
+.B kline
+continuation-passing shell and Linux isolation substrate.
+It never touches
+.B libalpm
+internals, delegating all system database queries and transactions to
+.BR pacman (8)
+and
+.BR vercmp (8).
+.PP
+Existing AUR
+.B PKGBUILD
+and
+.B .SRCINFO
+repositories work out of the box (with static metadata parsing),
+alongside native multi-entry
+.B KBUILD.kl
+recipes. Every package lowers into a canonical, parseable multi-entry
+.B plan.kl
+assembly module verified by
+.B kline check
+and tracked in an approve-only two-checkpoint bare
+.I ledger.git
+repository.
+.SH COMMANDS
+.TP
+.B (no arguments)
+Run a full official repository
+.RB ( "sudo pacman -Syu" )
+plus AUR upgrade.
+.TP
+.BI upgrade " [flags]"
+Same as bare
+.BR maur .
+.TP
+.BI build " [flags] <pkg|dir>..."
+Build AUR packages or local
+.BR KBUILD.kl / PKGBUILD
+directories inside rootless sandboxes (add
+.B \-\-install
+to install via
+.BR "pacman -U" ).
+.TP
+.BI install " [flags] <pkg>..." ", \-S [flags] <pkg>..."
+Install official repository packages via
+.B pacman -S
+and AUR packages via the sandboxed pipeline (skips already up-to-date AUR
+packages unless
+.B \-\-rebuild
+is passed).
+.TP
+.BI search " <query>..." ", \-Ss <query>..."
+Search AUR via RPC v5 (with exact-match promotion, popularity sorting, and
+.B [Installed]
+badges).
+.B \-Ss
+also searches official repositories.
+.TP
+.BI info " <pkg>..." ", \-Si <pkg>..."
+Show package metadata.
+.B \-Si
+queries official repositories as well as AUR.
+.TP
+.BI inspect " <dir|tangled-ref>"
+Inspect a local
+.BR PKGBUILD / .SRCINFO
+or
+.B KBUILD.kl
+directory—or a remote Tangled reference
+.RI ( did:plc:... ,
+.IR owner/slug ,
+.IR owner/slug//dir@ref )—statically
+without cloning or executing shell code.
+.TP
+.BI get " <ref> [dest]" ", \-G <ref> [dest]"
+Clone an AUR or Tangled package repository locally without installing.
+.TP
+.BI auth " <login|status|switch|logout|setup-git>"
+Manage isolated AT Protocol sessions in
+.I $XDG_STATE_HOME/maur/tangled/
+via
+.BR maur-tangled ,
+or wire
+.B !maur-tangled git-credential
+into an existing Tangled clone
+.RB ( setup-git ).
+.TP
+.BI sources " [list|verify|prune]"
+Inspect, re-verify provenance against origin knots/PDS, or prune externally
+removed package entries in
+.IR $XDG_STATE_HOME/maur/bindings.json .
+.TP
+.BI vote " [--dedup] <ref>" ", unvote <ref>"
+Explicitly star or unstar a Tangled repository on the acting user's PDS
+.RB ( org.tangled.feed.star ).
+Installation never stars automatically.
+.TP
+.BI feedback " [list|post|setup] ..."
+Inspect comments on, post to, or set up a canonical repository-owned
+.B package-feedback
+issue thread (stored in
+.B KBUILD.kl
+.I meta.feedback_uri
+and/or
+.B PKGBUILD
+.I xdata ).
+.TP
+.BI init " [<name>] [--here] [--kbuild-only|--pkgbuild-only] [--knot <h>] [--local-only] [--no-feedback]"
+Initialize a package Git repository (scaffolding both
+.B KBUILD.kl
+and
+.BR PKGBUILD + .SRCINFO
+by default), optionally creating the Tangled repository and canonical feedback issue.
+.TP
+.BI pull " [<ref>] [dest]"
+Fast-forward pull with
+.B .SRCINFO
+freshness and dual-recipe parity warnings, or clone push-ready with acting-user bare shorthand.
+.TP
+.BI push " [--create] [--dir <d>] [--regen-srcinfo] [--no-check]"
+Verify
+.B kline check KBUILD.kl ,
+.B .SRCINFO
+freshness, dual-recipe parity,
+.I feedback_uri
+authority, and clean git status before pushing to the origin knot.
+.B \-\-regen-srcinfo
+writes
+.B .SRCINFO
+and refuses to push until committed.
+.TP
+.BI review " [flags] <pkg>" ", review \-\-list" ", review \-\-history [\-p] [\-\-plan] [\-\-builds] <pkg>"
+.TQ
+.BI review " \-\-window <N> <pkg>" ", review \-\-from-anchor <pkg>" ", review \-\-anchor <pkg>" ", review \-\-reset <pkg|\-\-all>"
+Inspect incremental git diffs via hardened
+.BR git (1)
+with pre/post-review SHA-256 TOCTOU verification (hiding raw
+.B .SRCINFO
+diff noise while surfacing compact dependency,
+.BR validpgpkeys ,
+and
+.B plan.kl
+capability deltas), execute any external diff
+.B reviewer
+configured in
+.I config.kl
+(for example
+.B aur-diff-check
+/ Jev), list reviewed commit watermarks
+.RB ( \-\-list ),
+inspect the approve-only secondary bare git ledger
+.RB ( \-\-history ,
+add
+.B \-p
+for stored step diffs,
+.B \-\-plan
+for stored
+.I plan.kl
+assembly, and
+.B \-\-builds
+for completed build receipts on
+.IR builds/<pkg> ),
+compute collapsed multi-step boiling-frog net diffs purely from
+.I ledger.git
+.RB ( \-\-window " <N>"
+or
+.BR \-\-from-anchor ,
+emitting pure git unified diff bytes to stdout when piped),
+move the baseline anchor tag
+.RB ( \-\-anchor ),
+or clear mutable reviewed watermarks
+.RB ( \-\-reset ,
+without mutating
+.IR ledger.git ).
+Pass
+.B \-\-since=<rev>
+to replay any historical commit range (e.g.
+.BR HEAD~1 )
+in read-only mode without modifying watermarks or
+.IR ledger.git .
+.TP
+.BI plan " [flags] <pkg|dir>"
+Emit the canonical, parseable, multi-entry executable
+.B kline
+assembly module
+.RB ( schema = \(dqmaur.plan/v1\(dq )
+for a package or local recipe directory without touching disk or network.
+AUR plans include
+.B entry fetch
+followed by
+.B entry review
+before any source handling or build stage.
+The output is directly verifiable by
+.B kline check -
+and records per-step capability summaries
+.RB ( step_caps )
+and SHA-256 hashes
+.RB ( step_sha256 ).
+.TP
+.BI shell " [flags] [\-\-from-ledger|\-\-from-build] <pkg|dir> [entry]"
+Open an interactive
+.B kline
+sandbox & supervision shell pre-loaded with the exact setup prefix
+.RB ( pivot_root ,
+Landlock, seccomp, dependency-derived
+.IR /opt/* ,
+and environment) of a package's compiled
+.B plan.kl
+entry (defaulting to
+.BR build ).
+Pass
+.B \-\-from-ledger
+or
+.B \-\-from-build
+to inspect the archived
+.I plan.kl
+from
+.I pkg/<pkg>
+or
+.I builds/<pkg>
+in
+.IR ledger.git .
+Inside the shell,
+.B :step [\-\-ops] ,
+.B :plan ,
+.B :audit <cmd>
+.RB ( seccomp_unotify ),
+.B scope show ,
+and
+.B :export
+are directly available while the host shell remains un-sandboxed.
+.TP
+.BI fetch " <pkg>"
+Clone or fast-forward update an AUR repository inside the fetch sandbox.
+.TP
+.BI checkupdates " [\-\-devel]"
+Check installed foreign packages
+.RB ( "pacman -Qm" )
+against AUR using
+.BR vercmp (8)
+(and floating
+.B git+
+upstreams via
+.B git ls-remote
+when
+.B \-\-devel
+is set, with automatic
+.I .g<shortsha>
+fallback).
+.TP
+.BI clean " [\-\-all] [\-\-dry-run]"
+Remove build artifacts inside cached package directories (preserving git
+clones, review watermarks, per-package capability overrides, and
+.IR ledger.git ),
+or remove all cached package repos with
+.BR \-\-all .
+.TP
+.BI pack " <recipe-dir> <staging-pkgdir> [out.pkg.tar.zst]"
+Generate
+.B .PKGINFO
+from static recipe metadata and pack a root-owned Arch package archive via
+.BR bsdtar (1)
+and
+.BR zstd (1)
+without
+.BR fakeroot (1).
+.TP
+.B config
+Print the active resolved configuration (including
+.IR config.kl ,
+configured external
+.BR reviewers ,
+.BR review_artifact
+policy, and active
+.I caps/*.kl
+overrides).
+.TP
+.BI completions " bash|zsh|fish"
+Print shell completion scripts to stdout.
+.TP
+.BR \-Q* ", " \-R* ", " \-U* ", " \-D* ", " \-F*
+Pass through directly to
+.BR pacman (8)
+(with
+.B sudo
+for mutating operations and automatic
+.B \-\-color
+forwarding).
+.SH OPTIONS
+.TP
+.BR \-\-aur-only ", " \-\-repo-only
+Restrict upgrades to AUR or official repositories respectively.
+.TP
+.B \-\-devel
+Also probe floating
+.B git+
+VCS upstreams for updates.
+.TP
+.B \-\-dry-run
+Print planned actions without mutating disk or system packages.
+.TP
+.B \-\-install
+Install built packages via
+.B pacman -U
+(for
+.B build
+and
+.BR plan ).
+.TP
+.B \-\-allow-net-build
+Keep network access enabled during the
+.B build
+stage.
+.TP
+.B \-\-no-check
+Skip
+.B check()
+during
+.B PKGBUILD
+builds and skip
+.B entry check
+on
+.B KBUILD.kl
+recipes.
+.TP
+.B \-\-skip-review
+Skip interactive / batch review prompts without recording review approval.
+.TP
+.B \-\-force-review
+Prompt for review even when
+.B HEAD
+already matches the last approved commit.
+.TP
+.BI \-\-since= rev
+Override the review base revision with an explicit git commit or ref (for
+example
+.BR HEAD~1 )
+to inspect a historical delta in read-only mode without modifying persisted
+watermarks or
+.IR ledger.git .
+.TP
+.B \-\-noconfirm
+Disable interactive confirmation prompts. Unreviewed diffs, TOCTOU failures,
+and mid-build capability/high-severity artifact drift always fail closed even
+under
+.BR \-\-noconfirm .
+.TP
+.B \-\-import-pgp-keys
+Fetch declared
+.B validpgpkeys
+into the isolated per-package
+.I .gnupg
+keyring during
+.BR prepare .
+.TP
+.B \-\-clean
+Wipe prior build artifacts before
+.B prepare
+and
+.BR build .
+.TP
+.B \-\-rebuild
+Rebuild AUR packages even when the installed version is already up to date.
+.TP
+.B \-\-step
+Execute compiled
+.B plan.kl
+steps interactively one by one
+.RB ( "[R]un / [v]iew / [d]ebug / [o]ps / [s]kip / [q]uit" ).
+Pressing
+.B d
+(before a step or on failure) drops into an interactive
+.B kline
+sandbox shell pre-loaded with that step's exact isolation prefix; pressing
+.B o
+delegates directly to
+.B kline
+op-level continuation stepping
+.RB ( "runStep \-\-ops" )
+so individual mounts, Landlock rules, and seccomp transitions can be stepped
+one by one.
+When a step fails,
+.B maur
+prints a kernel capability denial report captured via
+.B seccomp_unotify
+(denied seccomp syscalls and offline
+.B net:none
+IPv4/IPv6
+.BR connect (2)
+attempts with process names and targets), suggests minimal capability grants
+(applicable with
+.B a
+or explicitly via
+.BR +net ,
+.BR +rustup ,
+.BR +cargo ,
+.BR +ccache ,
+.BR +gomod ,
+.BR "+rx <path>" ,
+.BR "+ro <path>" ),
+persists them into
+.IR $XDG_STATE_HOME/maur/caps/<pkgbase>.kl ,
+recompiles
+.IR plan.kl ,
+displays the capability delta, and retries only the failed step.
+.TP
+.BI \-\-color= always | auto | never ", " "\-\-color " always | auto | never
+Control color output forwarded to
+.BR pacman (8)
+and built-in diff views.
+Defaults to
+.BR auto .
+.TP
+.BI \-\-sandbox-rx= path
+Grant an extra read+execute host path inside Landlock (e.g.
+.IR ~/.ghcup ).
+Repeatable.
+.TP
+.BI \-\-sandbox-ro= path
+Grant an extra read-only host path inside Landlock. Repeatable.
+.SH PIPELINE AND SANDBOXING
+Every AUR transaction runs through staged
+.B kline
+continuations compiled into a canonical multi-entry
+.BR plan.kl :
+.TP
+.B sync
+Runs
+.B sudo pacman -Syu
+(or
+.BR -Syyu )
+before checking AUR updates to avoid partial upgrades.
+.TP
+.B fetch
+Clones or updates AUR repositories under advisory per-package
+.BR flock (2)
+locking (FD 9),
+.B PR_SET_CHILD_SUBREAPER
++
+.BR PR_SET_PDEATHSIG (SIGTERM),
+a
+.B pidfd
+timeout, and Landlock restricted to HTTPS/HTTP/SSH + DNS and writes strictly
+inside
+.I $XDG_CACHE_HOME/maur/packages
+and
+.IR /tmp .
+.TP
+.B review
+Integrated as
+.B entry review
+immediately after
+.BR fetch .
+Runs hardened
+.BR git (1)
+.RB ( core.hooksPath=/dev/null ,
+.BR core.fsmonitor=false ,
+.BR diff.external= ,
+.BR core.attributesFile=/dev/null ,
+.BR "\-\-no-ext-diff \-\-no-textconv \-\-no-renames \-\-full-index \-\-color=never" )
+with pre- and post-review SHA-256 TOCTOU snapshots across canonical repository
+roots and all tracked files (including
+.B .SRCINFO
+and executable mode bits, rejecting unmerged entries, submodules, parent
+symlinks, FIFOs/devices, and oversized trees). Uncommitted working-tree edits
+are diffed via a private temporary
+.BR GIT_INDEX_FILE .
+Configured external
+.B reviewer
+/
+.B reviewers
+commands (executed directly without a shell) receive raw unified diff bytes on
+stdin and emit JSON (either
+.B aur-diff-check \-\-format=json
+or
+.BR maur.attest/v1 ),
+with O(1) retry deduplication via
+.I refs/maur/diff/<pkgbase>/<diff_sha256>
+in
+.IR ledger.git .
+The unified colorized diff, reviewer scores, chain trajectory, and
+.B plan_delta
+render through
+.B less -RX
+(or
+.BR $MAUR_PAGER / $PAGER )
+followed by a fail-closed 3-tier prompt:
+.BR "[Y/n/d]"
+when all changed diffs pass with
+.B nothing > 50%
+and zero capability widenings;
+.BR "[y/N/d]"
+when manual review is advised, no external reviewer is configured, or
+.B plan_delta
+widens sandbox capabilities; or an explicit
+.B "proceed unchecked"
+phrase whenever a configured reviewer fails or times out.
+.TP
+.B download / verify / extract / prepare
+For standard HTTP/HTTPS,
+.BR git+ ,
+and local sources (without detached PGP signatures),
+.B maur
+compiles source handling into three native
+.B kline
+assembly steps before any
+.B PKGBUILD
+shell code runs:
+.B download
+(online
+.BR curl / git
+only, without extra toolchains or caches),
+.B verify
+(strictly offline
+.B net none
+checksum validation via kernel-sealed
+.B memfd
+stdin), and
+.B extract
+(strictly offline
+.B net none
+linking and
+.BR bsdtar / git
+checkout into
+.IR src/ ).
+If the
+.B PKGBUILD
+defines
+.B prepare()
+(or uses exotic VCS/PGP sources, or a
+.B KBUILD.kl
+defines
+.BR "entry prepare" ),
+.B prepare
+runs inside a rootless
+.B user+mount+uts
+namespace
+.RB ( map_root=false ),
+pivoted via
+.B ns.pivot_root
+into a minimal read-only
+.B tmpfs
+rootfs (binding only
+.IR /usr ,
+.IR /etc ,
+.IR /var/lib/pacman ,
+dependency-derived
+.I /opt/<subdir>
+toolchains resolved from
+.BR pacman (8),
+minimal
+.IR /dev ,
+private
+.IR /tmp ,
+isolated
+.BR workDir / HOME ,
+public-only GPG keyring seeding, single-file DNS
+.I resolv.conf
+target without exposing
+.IR /run/user/* ,
+and read-write opt-in shared build caches),
+stacking capability drop, Landlock, and hardened cBPF seccomp.
+.TP
+.B build / check
+Runs
+.B PKGBUILD
+.B build()
+(and optional
+.BR pkgver() / check() )
+via Arch's modular
+.I /usr/share/makepkg/buildenv.sh
+(or
+.B KBUILD.kl
+.BR "entry build" / "entry check" )
+strictly offline by default inside a rootless
+.B user+net+mount+uts
+namespace
+.RB ( map_root=false )
+pivoted into the minimal read-only
+.B tmpfs
+rootfs (host
+.IR /home ,
+.IR /root ,
+.IR /run ,
+unrelated
+.IR /opt/* ,
+and host
+.I /dev/*
+hardware nodes are
+.BR ENOENT ),
+with Landlock
+.B net none
+and hardened seccomp supervised via cold-path
+.B seccomp_unotify
+denial capture. Opt-in
+.BR gomodcache ,
+.BR cargo_home ,
+and
+.B rustup_home
+caches are bind-mounted read-only when offline, while
+.B ccache_dir
+remains read-write.
+.TP
+.B package / tidy / pack
+For
+.B PKGBUILD
+recipes, replaces monolithic
+.B makepkg
+and
+.BR fakeroot (1)
+with three strictly offline
+.RB ( net\ none )
+rootless
+.B map_root=true
+steps:
+.B package
+runs
+.B package()
+(or split
+.BR package_<subpkg>() )
+into
+.I pkg/<subpkg>
+with native kernel
+.B uid=0/gid=0
+mapping;
+.B tidy
+runs
+.I /usr/share/makepkg/tidy.sh
+and
+.I lint_package.sh
+inside a minimal
+.I /usr
++
+.I workDir
+sandbox (without
+.I /opt/*
+or shared caches); and
+.B pack
+generates
+.B .PKGINFO
+(with
+.IR autodep.sh ),
+.B .BUILDINFO
+.RB ( "buildtool = maur" ),
+.BR .INSTALL / .CHANGELOG ,
+.BR .MTREE ,
+and root-owned
+.BR bsdtar (1)
+archives without executing any
+.B PKGBUILD
+functions.
+.TP
+.B artifact review & install
+After
+.B pack
+succeeds,
+.B maur
+hashes each built archive, extracts
+.B .PKGINFO
+and decompressed
+.BR .MTREE ,
+checks for security risk flags (SUID/SGID modes,
+.BR .INSTALL
+scriptlets, privileged
+.IR /etc/*
+files, and systemd units) and mid-build capability drift, commits Checkpoint 2
+into
+.IR builds/<pkgbase> ,
+applies the
+.B review_artifact
+gate
+.RB ( on-drift " (default), " always ", or " never ),
+filters built archives to the requested split
+.B pkgname
+set, and installs via
+.BR "sudo pacman -U --needed" .
+.SH ATTESTATION AND BUILD LEDGER
+.B maur
+maintains an approve-only two-checkpoint bare git repository at
+.IR $XDG_STATE_HOME/maur/ledger.git
+(separate from
+.I $XDG_CACHE_HOME/maur/packages
+and preserved across
+.BR "maur clean --all" ).
+Nothing is ever committed on declined reviews, TOCTOU failures,
+.B \-\-since
+replays, or failed builds.
+Each package has clean linear refs:
+.TP
+.I refs/heads/pkg/<pkgbase>
+Checkpoint 1: one linear commit per
+.B approved
+review;
+.I pkg/<pkgbase>~N
+is always
+.I N
+approvals back. Each commit tree contains
+.I review.json
+.RB ( schema: " maur.ledger/v2" ,
+including
+.B plan_sha256
+and per-step
+.BR step_sha256 ),
+the reviewed canonical
+.IR plan.kl ,
+bounded tracked AUR files under
+.I snapshot/
+(<= 512 KiB per file, <= 4 MiB per commit; oversized files are recorded in
+.B snapshot_omitted
+while still covered by
+.BR to_tree_sha256 ),
+optional
+.I diff.patch
+(<= 2 MiB), and optional
+.IR attestations/*.json .
+Because each commit carries its own
+.IR snapshot/ ,
+cumulative boiling-frog diffs
+.RB ( "\-\-window <N>"
+and
+.BR \-\-from-anchor )
+work even after
+.B "maur clean --all"
+or upstream AUR force-pushes.
+.TP
+.I refs/heads/builds/<pkgbase>
+Checkpoint 2: one linear commit per completed build after
+.B pack
+succeeds, linked back to
+.BR review_commit .
+Each commit tree contains
+.I build.json
+.RB ( schema: " maur.build/v1" ,
+recording per-step execution trace, live
+.B \-\-step
+capability grants, kernel
+.B seccomp_unotify
+denial events, mid-build
+.BR plan_delta ,
+and archive SHA-256 digests + risk flags), the executed
+.IR plan.kl ,
+and per-package
+.I artifacts/<pkgname>.PKGINFO
+and decompressed
+.I artifacts/<pkgname>.MTREE
+snapshots for continuous cross-version file-list diffing.
+.TP
+.I refs/tags/anchor/<pkgbase>
+Baseline full-audit commit for cumulative
+.B \-\-from-anchor
+diffs (auto-set on first approval; movable via
+.BR "maur review --anchor <pkg>" ).
+.TP
+.I refs/maur/diff/<pkgbase>/<diff_sha256>
+Local O(1) retry-cache pointer to the latest verified
+.B checked
+attestation for that exact diff digest.
+.SH CONFIGURATION
+.I $XDG_CONFIG_HOME/maur/config.kl
+accepts only static
+.B meta { ... }
+blocks (executable statements are rejected). Supported keys:
+.BR sudo ,
+.BR pacman ,
+.BR makepkg ,
+.BR aur_url ,
+.BR pager ,
+.BR color ,
+.BR reviewer ,
+.BR reviewers ,
+.BR review_artifact ,
+.BR devel ,
+.BR run_check ,
+.BR import_pgp_keys ,
+.BR clean_build ,
+.BR offline_build ,
+.BR pivot_root ,
+.BR allow_net_build ,
+.BR enable_landlock ,
+.BR enable_seccomp ,
+.BR nofile_limit ,
+.BR fetch_timeout_s ,
+.BR sandbox_rx ,
+.BR sandbox_ro ,
+.BR ccache_dir ,
+.BR gomodcache ,
+.BR cargo_home ,
+and
+.BR rustup_home .
+.PP
+Example external reviewer configuration in
+.IR config.kl :
+.PP
+.nf
+meta {
+  reviewer = "~/.local/bin/aur-diff-check --format=json --api-key-file ~/.config/aur-diff-check/openrouter.key --model typesafe/jev-1.14"
+  review_artifact = "on-drift"
+}
+.fi
+.PP
+See
+.I /usr/share/doc/maur/config.kl.example
+(or
+.IR ~/.local/share/doc/maur/config.kl.example ).
+.SH ENVIRONMENT
+Precedence: built-in defaults <
+.I config.kl
+< environment variables < CLI flags.
+.TP
+.BR XDG_CONFIG_HOME ", " XDG_CACHE_HOME ", " XDG_STATE_HOME
+Standard XDG base directories.
+.TP
+.BR MAUR_COLOR ", " NO_COLOR
+Override default color mode
+.RB ( auto | always | never ).
+Non-empty
+.B NO_COLOR
+sets
+.B never
+unless overridden by
+.B MAUR_COLOR
+or
+.BR \-\-color .
+.TP
+.BR MAUR_PAGER ", " PAGER
+Override default review pager
+.RB ( "less -RX" ).
+.TP
+.BR MAUR_REVIEWER
+Append an external diff reviewer command (parsed without a shell; supports
+quotes and
+.I ~/
+expansion).
+.TP
+.BR MAUR_SUDO ", " MAUR_DEVEL
+Override privilege command or enable
+.B \-\-devel
+.RB ( 1 / true ).
+.TP
+.BR MAUR_SANDBOX_RX ", " MAUR_SANDBOX_RO
+Colon-separated extra Landlock read+exec or read-only paths.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/maur/config.kl
+Declarative user configuration.
+.TP
+.I $XDG_CACHE_HOME/maur/packages/<pkgbase>
+Cached AUR git repositories and build directories.
+.TP
+.I $XDG_STATE_HOME/maur/reviewed/<pkgbase>
+Mutable approved git commit watermarks (cleared by
+.BR "maur review --reset" ).
+.TP
+.I $XDG_STATE_HOME/maur/caps/<pkgbase>.kl
+Optional per-package declarative capability overrides (same static
+.B meta { ... }
+format as
+.IR config.kl ),
+populated manually or via interactive
+.B \-\-step
+recovery grants.
+.TP
+.I $XDG_STATE_HOME/maur/ledger.git
+Shared bare two-checkpoint attestation & build ledger storing per-package linear
+chains
+.RI ( pkg/<base> ,
+.IR builds/<base> ,
+.IR anchor/<base> ),
+.I review.json
+.RB ( maur.ledger/v2 ),
+.I build.json
+.RB ( maur.build/v1 ),
+.IR plan.kl ,
+.IR snapshot/ ,
+.IR artifacts/ ,
+.IR diff.patch ,
+and optional
+.IR attestations/*.json .
+.TP
+.I $XDG_STATE_HOME/maur/vcs/<pkgbase>
+Persisted upstream commit SHAs for
+.B \-\-devel
+VCS packages.
+.SH EXAMPLES
+.nf
+# Full official + AUR upgrade
+maur
+
+# AUR-only upgrade including floating *-git packages (dry run first)
+maur -Sua --devel --dry-run
+maur -Sua --devel
+
+# Inspect canonical executable kline plan.kl (and verify with kline check)
+maur plan yay | kline check -
+
+# Open an interactive kline shell inside a package's exact build sandbox
+maur shell gufo
+maur shell --from-build gufo build
+
+# Step interactively through a build with live capability grant recovery
+maur build --step yay
+
+# Review a package or inspect its 2-checkpoint ledger & boiling-frog diffs
+maur review --force-review yay
+maur review --history -p --plan yay
+maur review --history --builds yay
+maur review --window 5 yay
+maur review --from-anchor yay
+maur review --anchor yay
+
+# Build a local KBUILD.kl recipe inside the offline sandbox
+maur build --sandbox-rx=~/.ghcup .
+.fi
+.SH LICENSE
+Copyright 2026 Svilen Kozhuharov. Licensed under the Apache License, Version 2.0.
+.SH SEE ALSO
+.BR pacman (8),
+.BR makepkg (8),
+.BR vercmp (8),
+.BR bsdtar (1)

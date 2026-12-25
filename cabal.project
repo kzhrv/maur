@@ -1,0 +1,7 @@
+packages: .
+
+source-repository-package
+  type: git
+  location: https://tangled.org/kzhrv.tngl.sh/kline
+  -- kline v0.2.0
+  tag: e5f09ff3305eb35f44baefe3e9e7dab613eba7f2

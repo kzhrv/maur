@@ -1,0 +1,45 @@
+# maur
+
+**`maur`** is a sandboxed Arch Linux AUR package orchestrator built on top of [`kline`](https://tangled.org/kzhrv.tngl.sh/kline), with verifiable executable `plan.kl` assemblies and an approve-only 2-checkpoint `ledger.git`.
+
+```sh
+maur                                 # official pacman -Syu + sandboxed AUR upgrade
+maur -Sua --devel --dry-run          # preview AUR + floating *-git updates
+maur -S ripgrep yay                  # install official repo + sandboxed AUR packages
+maur plan yay | kline check -        # emit & statically verify canonical plan.kl
+maur shell yay                       # interactive kline REPL inside yay's pivot_root build sandbox
+maur build --step yay                # step through plan.kl with [d]ebug, [o]ps & live cap grants
+maur review --history --builds yay   # inspect Checkpoint 2 build receipts & .MTREE risk flags
+```
+
+> New to `maur`? Read the **[Primer](PRIMER.md)** for the full rationale, progressive examples (from everyday `pacman`-style upgrades to boiling-frog diff auditing, `seccomp_unotify` capability recovery, op-level sandbox stepping, and native `KBUILD.kl` recipes), and architecture walkthrough.
+
+## Core Ideas
+
+- **Delegates to `pacman`, packs natively:** delegates all system DB queries and transactions to `pacman` and `vercmp` (without linking `libalpm`), with familiar pacman-style flags (`maur`, `-Syu`, `-Sua`, `-S`, `-Ss`, `-Si`, `-Q*`, `-R*`). Produces root-owned `.pkg.tar.zst` archives via unprivileged `map_root=true` + `bsdtar` (without `fakeroot`).
+- **Rootless `pivot_root` + Landlock + seccomp sandboxing by default:** splits builds across bounded `fetch`, native `download`/`verify`/`extract`, `prepare`, strictly offline `build`/`check` (where host `/home`, `/root`, `/run`, `/dev/dri`, and unrelated `/opt/*` are `ENOENT`), and offline `package`/`tidy`/`pack` stages.
+- **Canonical executable `plan.kl` (`maur.plan/v1`):** compiles both legacy `PKGBUILD` repos and native declarative `KBUILD.kl` recipes into parseable multi-entry `kline` assembly—verifiable with `kline check -`, inspectable in `maur shell`, and steppable via `maur build --step` (`[d]ebug`, `[o]ps`, `seccomp_unotify` denial reports, and per-package grants persisted in `caps/<pkg>.kl`).
+- **Hardened batch review & approve-only 2-checkpoint `ledger.git`:** isolates `git`, hides raw `.SRCINFO` churn while surfacing dependency/PGP and `plan_delta` changes, enforces SHA-256 TOCTOU checks, supports external diff reviewers (e.g. `aur-diff-check` / Jev), records Checkpoint 1 (`pkg/<pkg>`) + Checkpoint 2 (`builds/<pkg>` with `.PKGINFO`, `.MTREE`, and risk flags), and computes cumulative boiling-frog diffs (`--window <N>`, `--from-anchor`) even after `maur clean --all`.
+
+## Usage
+
+```sh
+# Build & test (pins kline via cabal.project)
+cabal build all
+cabal test
+
+# Self-host maur from its native KBUILD.kl
+maur inspect .
+maur plan  --sandbox-rx=~/.ghcup . | kline check -
+maur build --sandbox-rx=~/.ghcup .
+```
+
+## Documentation
+
+- **[Primer](PRIMER.md):** progressive walkthrough from basic upgrades to `ledger.git` auditing, interactive sandbox debugging, and writing native `KBUILD.kl` recipes.
+- **Manual page:** `man maur` ([doc/maur.1](doc/maur.1)) — complete CLI, flags, sandbox stages, `config.kl` keys, environment variables, and `ledger.git` schema.
+- **Examples:** [config.kl.example](config.kl.example) and [KBUILD.kl](KBUILD.kl).
+
+## License
+
+Copyright 2026 Svilen Kozhuharov. Licensed under the [Apache License, Version 2.0](LICENSE).

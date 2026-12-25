@@ -1,0 +1,113 @@
+cabal-version:      3.4
+name:               maur
+version:            0.1.0.0
+synopsis:           Sandboxed Arch Linux AUR package orchestrator powered by kline
+description:
+  maur orchestrates Arch Linux AUR package builds and upgrades on top of the
+  kline continuation-passing substrate. It never touches libalpm internals
+  (delegating all system database transactions to pacman), leads with
+  rootlessly sandboxed PKGBUILD execution (Landlock + seccomp + rootless
+  namespaces), supports static .SRCINFO and KBUILD.kl inspection,
+  static continuation plans (maur plan), compiled per-step Linux sandboxes,
+  and a bare secondary attestation git ledger.
+license:            Apache-2.0
+license-file:       LICENSE
+copyright:          Copyright (c) 2026 Svilen Kozhuharov
+author:             Svilen Kozhuharov
+maintainer:         s@kzhrv.com
+category:           System, Distribution
+homepage:           https://tangled.org/kzhrv.tngl.sh/maur
+bug-reports:        https://tangled.org/kzhrv.tngl.sh/maur/issues
+build-type:         Simple
+extra-doc-files:
+  README.md
+  PRIMER.md
+  doc/maur.1
+extra-source-files:
+  KBUILD.kl
+  config.kl.example
+
+source-repository head
+  type:     git
+  location: https://tangled.org/kzhrv.tngl.sh/maur
+
+common warnings
+  ghc-options:        -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints
+  default-language:   GHC2024
+  default-extensions:
+    BlockArguments
+    OverloadedStrings
+    TypeFamilies
+
+library
+  import:           warnings
+  hs-source-dirs:   src
+  exposed-modules:
+    Maur.Config
+    Maur.Source
+    Maur.Cache
+    Maur.Crypto
+    Maur.Json
+    Maur.SrcInfo
+    Maur.Xdata
+    Maur.Recipe
+    Maur.Aur
+    Maur.Tangled
+    Maur.Bindings
+    Maur.Pacman
+    Maur.Graph
+    Maur.Sandbox
+    Maur.Ledger
+    Maur.Review
+    Maur.Vcs
+    Maur.Kbuild
+    Maur.Pipeline
+    Maur.Plan
+    Maur.Completions
+    Maur.Cli
+  build-depends:
+    , base        >= 4.19 && < 5
+    , bytestring  >= 0.11 && < 0.13
+    , containers  >= 0.6  && < 0.8
+    , directory   >= 1.3  && < 1.4
+    , filepath    >= 1.4  && < 1.6
+    , kline       >= 0.2  && < 0.3
+    , process     >= 1.6  && < 1.7
+    , text        >= 2.0  && < 2.2
+    , unix        >= 2.8  && < 2.9
+
+executable maur
+  import:           warnings
+  hs-source-dirs:   app
+  main-is:          Main.hs
+  -- Disable GHC timer thread (-V0) so kline's unshare(CLONE_NEWUSER) runs
+  -- single-threaded in-process with PID stability.
+  ghc-options:      -rtsopts -with-rtsopts=-V0
+  build-depends:
+    , base
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , kline
+    , maur
+    , process
+    , text
+
+test-suite maur-test
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  main-is:          Main.hs
+  ghc-options:      -rtsopts -with-rtsopts=-V0
+  build-depends:
+    , base
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , kline
+    , maur
+    , process
+    , text
+    , unix

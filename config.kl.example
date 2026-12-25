@@ -1,0 +1,60 @@
+# Example declarative configuration for maur.
+# Copy to ~/.config/maur/config.kl to enable.
+#
+# Pure static `meta { ... }` only — executable commands are statically rejected.
+
+meta {
+  sudo            = "sudo"
+  pager           = "less -RX"
+  color           = "auto"        # "auto" | "always" | "never" (passed to pacman & diff views)
+  devel           = false
+  run_check       = true
+  import_pgp_keys = false
+  clean_build     = false
+
+  # Pre-install artifact review gate after `pack`:
+  #   "on-drift" (default): prompt if capabilities widened mid-build or SUID/.INSTALL/risky files changed
+  #   "always"            : always review built .pkg.tar.* summary before pacman -U
+  #   "never"             : skip pre-install artifact prompt (still records builds/<pkg> receipt)
+  review_artifact = "on-drift"
+
+  # Optional external diff reviewer(s) invoked directly during review (no shell,
+  # diff bytes on stdin, aur-diff-check --format=json or maur.attest/v1 JSON on stdout).
+  # reviewer = "~/.local/bin/aur-diff-check --format=json --api-key-file ~/.config/aur-diff-check/openrouter.key --model typesafe/jev-1.14"
+
+  # Keep builds offline globally while whitelisting specific packages whose
+  # upstream PKGBUILDs download modules inside build() (glob patterns allowed).
+  offline_build   = true
+  pivot_root      = true          # minimal tmpfs rootfs + dependency-derived /opt/<subdir> binds
+  allow_net_build = ["yay"]
+
+  # Host-granted extra read+exec / read-only Landlock paths (supports ~/...).
+  sandbox_rx      = ["~/.ghcup"]
+  sandbox_ro      = []
+
+  # Optional shared build caches selectively bind-mounted into the isolated HOME
+  # (ccache is rw; gomodcache, cargo_home & rustup_home are rw in prepare and ro in offline build).
+  # ccache_dir    = "~/.cache/ccache"
+  # gomodcache    = "~/go/pkg/mod"
+  # cargo_home    = "~/.cargo"
+  # rustup_home   = "~/.rustup"
+
+  nofile_limit    = 4096
+  fetch_timeout_s = 120
+
+  # Decentralized Tangled AUR integration (powered by the optional `maur-tangled` companion):
+  # Defaults to ["aur"] when `maur-tangled` is absent and ["aur", "tangled"] when installed.
+  # sources              = ["aur", "tangled"]
+  # tangled_helper       = "maur-tangled"
+  # tangled_appview      = "https://api.tangled.org"
+  # tangled_knot         = "knot1.tangled.sh"
+  # tangled_plc          = "https://plc.directory"
+  # tangled_account      = ""
+  # tangled_remote_style = "did"   # "did" | "named"
+  #
+  # Explicit user-approved third-party dependency provider bindings (plain list of strings):
+  # providers = [
+  #   "some-dep -> did:plc:example...//some-dep",
+  #   "libfoo.so=1-64 -> owner.example/archpkgs//libfoo"
+  # ]
+}

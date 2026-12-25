@@ -1,0 +1,39 @@
+[package]
+name = "maur-tangled"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+description = "Tangled / AT Protocol companion bridge for maur"
+
+[lib]
+name = "maur_tangled"
+path = "src/lib.rs"
+
+[[bin]]
+name = "maur-tangled"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23"
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+http = "1"
+jacquard-common = "0.12"
+open = "5"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "gzip", "query"] }
+rpassword = "7"
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tangled-sdk = { version = "0.0.4", features = ["oauth", "loopback"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "io-util", "net", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = { version = "2", features = ["serde"] }
+
+[dev-dependencies]
+wiremock = "0.6"
