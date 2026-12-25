@@ -83,6 +83,7 @@ entry build {
   let {
     BIN       = capture { cabal "--config-file=$CABAL_CFG" list-bin --offline "--project-dir=$WORK" "--project-file=$PROJ_FILE" "--builddir=$DIST" exe:maur }
     BUILDDATE = capture { date +%s }
+    PACKAGER  = env.get PACKAGER default="Unknown Packager"
   }
 
   run install -Dm755 $BIN "$PKGDIR/usr/bin/maur"
@@ -114,7 +115,7 @@ pkgdesc = $DESC
 url = $URL
 arch = x86_64
 builddate = $BUILDDATE
-packager = Svilen Kozhuharov <s@kzhrv.com>
+packager = $PACKAGER
 size = $SIZE
 license = Apache-2.0
 depend = glibc

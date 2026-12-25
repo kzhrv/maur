@@ -40,7 +40,7 @@ description: >-
   ```
 - **Requires `maur auth login <handle>` (OAuth loopback or `--password`):**
   ```sh
-  maur auth login kzhrv.tngl.sh           # add --no-browser over SSH, or --password
+  maur auth login <your-handle>           # add --no-browser over SSH, or --password
   maur auth status                        # verifies stored session live against PDS
   maur search --tangled <query>           # ~1-3s server-side api.tangled.org Zoekt search
   maur vote <ref> / maur unvote <ref>

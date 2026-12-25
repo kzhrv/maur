@@ -1862,13 +1862,16 @@ main = do
       when (null entries) (die ("staging directory is empty: " <> T.pack canonPkgDir))
       (_, duOut, _)   <- readProcessWithExitCode "du" ["-sb", canonPkgDir] ""
       (_, dateOut, _) <- readProcessWithExitCode "date" ["+%s"] ""
+      mPackager       <- lookupEnv "PACKAGER"
       let sizeBytes = case words duOut of
             (n : _) -> case reads n of [(v, "")] -> v; _ -> 0
             _       -> 0
           buildTs = case reads (T.unpack (T.strip (T.pack dateOut))) of
             [(v, "")] -> v
             _         -> 0
-          packager = "Svilen Kozhuharov <s@kzhrv.com>"
+          packager = case mPackager of
+            Just raw | let t = T.strip (T.pack raw), not (T.null t) -> t
+            _                                                       -> "Unknown Packager"
           pkgInfo  = renderPkgInfo (cfgArch cfg0) packager buildTs sizeBytes recipe
           outPath  = fromMaybe (defaultPkgArchivePath (cfgArch cfg0) canonRecipe recipe) mOut
       TIO.writeFile (canonPkgDir </> ".PKGINFO") pkgInfo

@@ -51,6 +51,7 @@ entry build {
   let {
     BIN       = "$TARGET/release/maur-tangled"
     BUILDDATE = capture { date +%s }
+    PACKAGER  = env.get PACKAGER default="Unknown Packager"
   }
 
   run install -Dm755 $BIN "$PKGDIR/usr/bin/maur-tangled"
@@ -72,7 +73,7 @@ pkgdesc = $DESC
 url = $URL
 arch = x86_64
 builddate = $BUILDDATE
-packager = Svilen Kozhuharov <s@kzhrv.com>
+packager = $PACKAGER
 size = $SIZE
 license = Apache-2.0
 depend = glibc
