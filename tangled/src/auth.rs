@@ -66,12 +66,13 @@ fn oauth_config(
     store: SecretStore,
     client_id: &str,
     scope: &str,
+    redirect_uri: Option<&str>,
 ) -> tangled::oauth::OAuthConfig {
+    let redir = redirect_uri.unwrap_or(RESTORE_REDIRECT);
     let cfg = if client_id == LOOPBACK_CLIENT_ID {
-        tangled::oauth::OAuthConfig::loopback(scope).redirect_uri(RESTORE_REDIRECT)
+        tangled::oauth::OAuthConfig::loopback(scope).redirect_uri(redir)
     } else {
-        tangled::oauth::OAuthConfig::new(client_id, RESTORE_REDIRECT, scope)
-            .client_name("maur-tangled")
+        tangled::oauth::OAuthConfig::new(client_id, redir, scope).client_name("maur-tangled")
     };
     cfg.plc(plc.trim_end_matches('/'))
         .shared_store(Arc::new(store))
@@ -174,9 +175,16 @@ pub async fn open_account(ctx: &RuntimeCtx, account: StoredAccount) -> Result<Op
             session_id,
             client_id,
             scope,
+            redirect_uri,
         } => {
             let flow = base
-                .oauth(oauth_config(&ctx.plc, store, client_id, scope))
+                .oauth(oauth_config(
+                    &ctx.plc,
+                    store,
+                    client_id,
+                    scope,
+                    redirect_uri.as_deref(),
+                ))
                 .map_err(Error::from_sdk)?;
             let _lock = lock_session(&ctx.state_dir)?;
             let client = flow
@@ -410,7 +418,7 @@ async fn login(ctx: &RuntimeCtx, args: LoginArgs) -> Result<StoredAccount> {
             ScopeMode::Transition => TRANSITION_SCOPES.to_owned(),
         };
         let flow = base
-            .oauth(oauth_config(&ctx.plc, store.clone(), &client_id, &scope))
+            .oauth(oauth_config(&ctx.plc, store.clone(), &client_id, &scope, None))
             .map_err(Error::from_sdk)?;
         let open_browser = !args.no_browser && std::io::stderr().is_terminal();
         let paste_mode =
@@ -464,6 +472,13 @@ async fn login(ctx: &RuntimeCtx, args: LoginArgs) -> Result<StoredAccount> {
             return Err(Error::auth("OAuth flow did not produce an OAuth session"));
         };
         let session_id = session.data.read().await.session_id.to_string();
+        let redirect_uri = session
+            .registry
+            .client_data
+            .config
+            .redirect_uris
+            .first()
+            .map(|u| u.as_str().to_owned());
         let pds = client.current().pds().await.map_err(Error::from_sdk)?;
         StoredAccount {
             did: authed_did.to_string(),
@@ -473,6 +488,7 @@ async fn login(ctx: &RuntimeCtx, args: LoginArgs) -> Result<StoredAccount> {
                 session_id,
                 client_id,
                 scope,
+                redirect_uri,
             },
         }
     };
@@ -630,4 +646,50 @@ async fn logout(ctx: &RuntimeCtx, args: LogoutArgs) -> Result<AuthActionResponse
         did: Some(acc.did),
         handle: Some(acc.handle),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_restore_preserves_redirect_port_in_client_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(dir.path());
+        let base = tangled::Tangled::builder().build();
+        let redir = "http://127.0.0.1:41235/oauth/callback";
+        let flow = base
+            .oauth(oauth_config(
+                crate::cli::DEFAULT_PLC,
+                store,
+                LOOPBACK_CLIENT_ID,
+                GROUPED_SCOPES,
+                Some(redir),
+            ))
+            .unwrap();
+        let cid = flow.client().registry.client_data.config.client_id.as_str();
+        assert!(
+            cid.contains("41235"),
+            "expected loopback client_id to preserve ephemeral port, got {cid}"
+        );
+        assert_eq!(
+            flow.client().registry.client_data.config.redirect_uris[0].as_str(),
+            redir
+        );
+    }
+
+    #[test]
+    fn oauth_method_serde_backward_compatible() {
+        let legacy = r#"{"method":"oauth","session_id":"s1","client_id":"loopback","scope":"atproto"}"#;
+        let parsed: Method = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            parsed,
+            Method::Oauth {
+                session_id: "s1".into(),
+                client_id: "loopback".into(),
+                scope: "atproto".into(),
+                redirect_uri: None,
+            }
+        );
+    }
 }

@@ -17,6 +17,10 @@ meta {
   arch        = ["x86_64"]
   license     = ["Apache-2.0"]
   depends     = ["glibc", "gmp", "libffi", "pacman", "git", "curl"]
+  optdepends  = [
+    "maur-tangled: decentralized Tangled AUR discovery, provenance, and publishing",
+    "aur-diff-check: AI-assisted Jev/OpenRouter diff triage during maur review"
+  ]
   makedepends = ["ghc", "cabal-install", "gcc", "libarchive", "zstd"]
   kline_repo  = "https://tangled.org/kzhrv.tngl.sh/kline"
   kline_tag   = "v0.2.0"
@@ -119,6 +123,8 @@ depend = libffi
 depend = pacman
 depend = git
 depend = curl
+optdepend = maur-tangled: decentralized Tangled AUR discovery, provenance, and publishing
+optdepend = aur-diff-check: AI-assisted Jev/OpenRouter diff triage during maur review
 """ atomic=true
 
   # Pack root-owned Arch package archive directly without fakeroot

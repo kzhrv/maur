@@ -103,6 +103,8 @@ pub enum Method {
         session_id: String,
         client_id: String,
         scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        redirect_uri: Option<String>,
     },
     Password,
 }
