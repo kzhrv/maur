@@ -919,7 +919,7 @@ testCliSyncAndInstall = do
   pure [rCli, rSandboxFlags, rShellCli, rSelfKbuild, rPrune, rSync, rInst, rColor]
 
 -- ---------------------------------------------------------------------------
--- 9. P0: Split-package archive filtering, GPG public keyring seeding, cache clean & live pacman -T/-Sp
+-- 9. Split-package archive filtering, GPG public keyring seeding, cache clean & live pacman -T/-Sp
 
 testP0Hardening :: IO [TestResult]
 testP0Hardening = do
@@ -1009,7 +1009,7 @@ testP0Hardening = do
     headOr _ (x:_) = x
 
 -- ---------------------------------------------------------------------------
--- 10. P1: Declarative config.kl, per-package sandbox policies, search sort, dep delta & review list/reset
+-- 10. Declarative config.kl, per-package sandbox policies, search sort, dep delta & review list/reset
 
 testP1ConfigAndUx :: IO [TestResult]
 testP1ConfigAndUx = do
@@ -1156,7 +1156,7 @@ testP1ConfigAndUx = do
     (map aurName (sortSearchResults "yay" [pLow, pPop, pExact]))
 
   -- 6. parseProceedAnswer & new CLI routes (config, review --list / --reset)
-  rProceedCli <- assertEq "parseProceedAnswer & P1 CLI commands (config, review --list/--reset)"
+  rProceedCli <- assertEq "parseProceedAnswer & CLI commands (config, review --list/--reset)"
     ( Just True, Just True, Just False, Nothing
     , Right ActConfig
     , Right ActReviewList
@@ -1174,7 +1174,7 @@ testP1ConfigAndUx = do
   pure [rCfg, rSplitRev, rBadCfg, rDelta, rGitDelta, rRevList, rSort, rProceedCli]
 
 -- ---------------------------------------------------------------------------
--- 11. P2: fd.lock, subreaper/pdeathsig, and shared cache ns.bind_rw / ns.bind_ro (Sim + Plan + live Linux)
+-- 11. fd.lock, subreaper/pdeathsig, and shared cache ns.bind_rw / ns.bind_ro (Sim + Plan + live Linux)
 
 testP2Hardening :: Bool -> IO [TestResult]
 testP2Hardening inSandbox = do
@@ -1200,7 +1200,7 @@ testP2Hardening inSandbox = do
       prepPlan  = renderPlan (prefix (prepareSandbox cfg workDir) (closed (exec (lit "true") [])))
       buildPlan = renderPlan (prefix (buildSandbox cfg "demo" workDir) (closed (exec (lit "true") [])))
 
-  rPlan <- assertTrue "P2 Plan emits subreaper, pdeathsig TERM, fd.lock 9, pivot_root, remount_ro, bind_rw (prepare+ccache), and bind_ro (offline gomod)"
+  rPlan <- assertTrue "Plan emits subreaper, pdeathsig TERM, fd.lock 9, pivot_root, remount_ro, bind_rw (prepare+ccache), and bind_ro (offline gomod)"
     ( T.isInfixOf "proc.subreaper" buildPlan
         && T.isInfixOf "proc.pdeathsig TERM" buildPlan
         && T.isInfixOf "fd.lock 9 exclusive" buildPlan
@@ -1218,7 +1218,7 @@ testP2Hardening inSandbox = do
   let (rcSim, os1) = runSim defaultMockOS (prefix (buildSandbox cfg "demo" workDir) (closed (exec (lit "true") [])))
       goGuest = "/mnt" <> T.pack (sharedCacheGuestPath workDir (SharedCache "gomodcache" "GOMODCACHE" goHost True False))
       ccGuest = "/mnt" <> T.pack (sharedCacheGuestPath workDir (SharedCache "ccache" "CCACHE_DIR" ccHost False False))
-  rSim <- assertEq "P2 Sim tracks subreaper, pdeathsig TERM, FD 9 exclusive lock, pivot_root, remount_ro, and bind_rw/bind_ro"
+  rSim <- assertEq "Sim tracks subreaper, pdeathsig TERM, FD 9 exclusive lock, pivot_root, remount_ro, and bind_rw/bind_ro"
     ( 0
     , True
     , Just SigTerm
@@ -1237,7 +1237,7 @@ testP2Hardening inSandbox = do
     )
 
   -- Live Linux 7.3 test: real rootless bind_ro (gomodcache EROFS!) + bind_rw (ccache writable!)
-  rLive <- skipIfSandboxed inSandbox "live Linux P2 sandbox: gomodcache bind_ro enforces EROFS while ccache bind_rw writes through" $ do
+  rLive <- skipIfSandboxed inSandbox "live Linux sandbox: gomodcache bind_ro enforces EROFS while ccache bind_rw writes through" $ do
     prepareSharedCacheMounts cfg workDir
     let outFile = workDir </> "p2-out.txt"
         liveProg = prefix (buildSandbox cfg "demo" workDir) $ closed $
@@ -1262,7 +1262,7 @@ testP2Hardening inSandbox = do
           _                             -> 111
     gotOut <- if liveCode == 0 then readFile outFile else pure ""
     ccObj  <- if liveCode == 0 then readFile (ccHost </> "obj.o") else pure ""
-    assertEq "live Linux P2 sandbox: gomodcache bind_ro enforces EROFS while ccache bind_rw writes through"
+    assertEq "live Linux sandbox: gomodcache bind_ro enforces EROFS while ccache bind_rw writes through"
       (0, "cached-go-module|EROFS", "cached-obj")
       (liveCode, gotOut, ccObj)
 
@@ -1270,7 +1270,7 @@ testP2Hardening inSandbox = do
   pure [rPlan, rSim, rLive]
 
 -- ---------------------------------------------------------------------------
--- 12. P3: Declarative KBUILD.kl sources/sha256, auto entry check, maur pack & completions
+-- 12. Declarative KBUILD.kl sources/sha256, auto entry check, maur pack & completions
 
 testP3KbuildAndCompletions :: IO [TestResult]
 testP3KbuildAndCompletions = do
@@ -2320,7 +2320,7 @@ testCompiledPlanAndStepper inSandbox = do
   pure [rSrcSums, rPgpFallback, rCompile, rLiveExec, rCapsLedger]
 
 -- ---------------------------------------------------------------------------
--- 17. Milestone 3: Split PKGBUILD (C compile + check + tidy strip + zero-fakeroot pack) & Kernel Denial Capture
+-- 17. Split PKGBUILD (C compile + check + tidy strip + zero-fakeroot pack) & Kernel Denial Capture
 
 testMilestone3SplitAndAudit :: IO [TestResult]
 testMilestone3SplitAndAudit = do
@@ -2502,7 +2502,7 @@ testMilestone3SplitAndAudit = do
   pure [rSplit, rAudit, rShellLive, rFailFast]
 
 -- ---------------------------------------------------------------------------
--- 18. Phase 2 Tangled integration: SourceId, Bindings, Config, Monorepo review,
+-- 18. Tangled integration: SourceId, Bindings, Config, Monorepo review,
 --     git archive worktree isolation, TierDefaultNo provenance hardening,
 --     MAUR_* reviewer env vars, unified SourceId DAG, sealed-memfd fetch Plan
 
@@ -2778,8 +2778,8 @@ testPhase2TangledIntegration = do
     )
     (T.unpack privPlan)
 
-  -- 9. Phase 2 CLI parsing
-  rPhase2Cli <- assertEq "Phase 2 CLI parses auth, sources, -G/get, --tangled/--aur, --dir, --branch, --account"
+  -- 9. Tangled CLI parsing
+  rPhase2Cli <- assertEq "Tangled CLI parses auth, sources, -G/get, --tangled/--aur, --dir, --branch, --account"
     ( Right (ActAuth ["login", "alice.test"])
     , Right (ActSources SourcesList)
     , Right (ActSources SourcesVerify)
@@ -2803,7 +2803,7 @@ testPhase2TangledIntegration = do
   pure [rSource, rCfg, rBindings, rDecoders, rMono, rProvTier, rUnifiedGraph, rMemfdPlan, rPhase2Cli]
 
 -- ---------------------------------------------------------------------------
--- 19. Phases 3 & 4: lexical xdata, social/repo decoders, CLI, dual-recipe
+-- 19. Lexical xdata, social/repo decoders, CLI, dual-recipe
 --     init -> push (stale .SRCINFO / --regen-srcinfo / parity / kline check)
 --     -> pull -> auth setup-git -> sandboxed build + tangled/KBUILD.kl check
 
@@ -2855,7 +2855,7 @@ testPhase3And4SocialAndPublishing = do
     , either (const False) (\s -> "feedback_uri = \"at://did:plc:good/org.tangled.track.ticket/42\"" `T.isInfixOf` s) eKbUpd
     )
 
-  -- 2. Phase 3 & 4 JSON decoders (vote, feedback resolve/list/post/setup, repo create)
+  -- 2. Social and repo JSON decoders (vote, feedback resolve/list/post/setup, repo create)
   let rawVote = "{\"schema\":\"maur.tangled/v1\",\"ok\":true,\"action\":\"unvoted\",\"repo_did\":\"did:plc:r1\",\"acting_did\":\"did:plc:a1\",\"acting_handle\":\"alice.test\",\"uris\":[\"at://a/1\",\"at://a/2\"],\"duplicate_records\":true,\"deleted_count\":2,\"settlement\":{\"status\":\"deleted\"}}"
       rawFRes = "{\"schema\":\"maur.tangled/v1\",\"ok\":true,\"repo_did\":\"did:plc:r1\",\"canonical\":{\"uri\":\"at://did:plc:r1/org.tangled.track.ticket/5\",\"rkey\":\"5\",\"cid\":\"cid5\",\"title\":\"package-feedback\",\"state\":\"open\",\"verified\":true},\"hints\":[]}"
       rawFList = "{\"schema\":\"maur.tangled/v1\",\"ok\":true,\"repo_did\":\"did:plc:r1\",\"ticket_rkey\":\"5\",\"comments\":[{\"uri\":\"at://u\",\"rkey\":\"c1\",\"cid\":\"cidc\",\"author_did\":\"did:plc:a1\",\"body\":\"works!\",\"reply_to_rkey\":null}]}"
@@ -2878,8 +2878,8 @@ testPhase3And4SocialAndPublishing = do
     , tcrRepoDid <$> decodeCreatedRepo rawRepo
     )
 
-  -- 3. Phase 3 & 4 CLI parsing
-  rP34Cli <- assertEq "Phase 3 & 4 CLI parses vote/unvote/feedback/auth setup-git/init/pull/push"
+  -- 3. Social and maintainer CLI parsing
+  rP34Cli <- assertEq "Social and maintainer CLI parses vote/unvote/feedback/auth setup-git/init/pull/push"
     ( Right (ActVote defaultCommonFlags "kandake.africa/tangled-cli-aur" True)
     , Right (ActUnvote defaultCommonFlags "did:plc:r1")
     , Right (ActFeedbackList defaultCommonFlags "did:plc:r1")
@@ -2990,7 +2990,7 @@ testPhase3And4SocialAndPublishing = do
   (ecInspectT, outInspectT, _) <- runMaurIn repoCwd ["inspect", "tangled"]
   (ecPlanT, outPlanT, _)       <- runMaurIn repoCwd ["plan", "tangled"]
 
-  rMaintainer <- assertEq "Phase 4 maintainer lifecycle: dual/single init, stale .SRCINFO, --regen-srcinfo commit gate, dual parity, kline check, pull, auth setup-git & tangled/KBUILD.kl"
+  rMaintainer <- assertEq "Maintainer lifecycle: dual/single init, stale .SRCINFO, --regen-srcinfo commit gate, dual parity, kline check, pull, auth setup-git & tangled/KBUILD.kl"
     ( (ExitSuccess, ExitSuccess, ExitSuccess)
     , ((True, True, True), (True, True), (True, True, True))
     , (ExitSuccess, True, ExitFailure 2, True)
@@ -3113,7 +3113,7 @@ testKlineConstraintIntegration inSandbox = do
     , directVerifyOk
     )
 
-  -- 5. Batch A: live Linux PID-1 + private /proc isolation in buildSandbox, pid_ns=false config fallback, and Verify widening detection
+  -- 5. Live Linux PID-1 + private /proc isolation in buildSandbox, pid_ns=false config fallback, and Verify widening detection
   let cfgNoPid = applyConfigMeta tmp (Map.singleton "pid_ns" (MetaBool False)) cfg0
       noPidPlan = renderPlan (prefix (buildSandbox cfgNoPid "demo" work) (closed (exit 0)))
       noPidVerified = either (const False) (const True) (verify (prefix (buildSandbox cfgNoPid "demo" work) (closed (exit 0))))
@@ -3121,7 +3121,7 @@ testKlineConstraintIntegration inSandbox = do
   pidPlan2 <- compileBuildPlan cfgNoPid "semdiff" kbDir (Just rec1) False False
   let pidDelta = diffCompiledPlans (Just (cbpPlanKl pidPlan1)) pidPlan2
   rPidIsolation <- if inSandbox
-    then assertEq "Batch A: pid_ns=false falls back cleanly and diffCompiledPlans flags pid_ns removal as widening (static)"
+    then assertEq "pid_ns=false falls back cleanly and diffCompiledPlans flags pid_ns removal as widening (static)"
       (False, True, True, True, True, True)
       ( spEnablePidNs (cfgSandbox cfgNoPid)
       , "ns.bind_rw /proc" `T.isInfixOf` noPidPlan && not ("ns.proc " `T.isInfixOf` noPidPlan)
@@ -3146,7 +3146,7 @@ testKlineConstraintIntegration inSandbox = do
             exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit pidCheckPy)]
       (rcLivePid, _) <- runPosixAudited [] pidBoxProg
       pidOutTxt <- if rcLivePid == 0 then T.pack <$> readFile pidCheckOut else pure ""
-      assertEq "Batch A: live maur buildSandbox runs as PID 1 with private /proc, pid_ns=false falls back cleanly, and diffCompiledPlans flags pid_ns removal as widening"
+      assertEq "live maur buildSandbox runs as PID 1 with private /proc, pid_ns=false falls back cleanly, and diffCompiledPlans flags pid_ns removal as widening"
         (0, "pid=1;procs=1;host=False", False, True, True, True, True, True)
         ( rcLivePid
         , pidOutTxt
@@ -3158,14 +3158,14 @@ testKlineConstraintIntegration inSandbox = do
         , any ("+ bind_rw:/proc" `T.isInfixOf`) pidDelta
         )
 
-  -- 6. Batch C: config.kl seccomp_deny=[...] live EPERM + audit + per-syscall widening gate
+  -- 6. config.kl seccomp_deny=[...] live EPERM + audit + per-syscall widening gate
   let cfgDeny = applyConfigMeta tmp (Map.singleton "seccomp_deny" (MetaList [MetaStr "pkey_alloc"])) cfg0
       denyPlanTxt = renderPlan (prefix (buildSandbox cfgDeny "demo" work) (closed (exit 0)))
   denyPlanCompiled <- compileBuildPlan cfgDeny "semdiff" kbDir (Just rec1) False False
   let denyAddDelta = diffCompiledPlans (Just (cbpPlanKl pidPlan1)) denyPlanCompiled
       denyRemDelta = diffCompiledPlans (Just (cbpPlanKl denyPlanCompiled)) pidPlan1
   rSeccompDeny <- if inSandbox
-    then assertEq "Batch C: config.kl seccomp_deny lowers cleanly and gates syscall removal as widening (static)"
+    then assertEq "config.kl seccomp_deny lowers cleanly and gates syscall removal as widening (static)"
       (True, False, True, True)
       ( "profile=hardened deny=[pkey_alloc]" `T.isInfixOf` denyPlanTxt
       , hasPlanCapWidening denyAddDelta
@@ -3185,7 +3185,7 @@ testKlineConstraintIntegration inSandbox = do
             exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit pkeyPy)]
       (rcDeny, evsDeny) <- runPosixAudited [] denyProg
       let hasPkeyAud = any (\case AuditSeccomp "pkey_alloc" _ _ -> True; _ -> False) evsDeny
-      assertEq "Batch C: config.kl seccomp_deny enforces live EPERM + audit and gates syscall removal as widening"
+      assertEq "config.kl seccomp_deny enforces live EPERM + audit and gates syscall removal as widening"
         (True, 0, True, False, True, True)
         ( "profile=hardened deny=[pkey_alloc]" `T.isInfixOf` denyPlanTxt
         , rcDeny
@@ -3199,7 +3199,7 @@ testKlineConstraintIntegration inSandbox = do
   pure [rVerifyBoxes, rFdLockGuard, rUnboundedPkgList, rSemDiff, rPidIsolation, rSeccompDeny]
 
 -- ---------------------------------------------------------------------------
--- 21. Phase 1 Multi-Forge Maintainer Sync (Tangled / GitHub / AUR SSH)
+-- 21. Multi-Forge Maintainer Sync (Tangled / GitHub / AUR SSH)
 
 testMultiForgeSync :: IO [TestResult]
 testMultiForgeSync = do
@@ -3383,7 +3383,7 @@ main = do
     , testLedgerAndAttestations
     , testPivotRootAndDepOptDerivation inSandbox
     , testCompiledPlanAndStepper inSandbox
-    , skipSuiteIfSandboxed inSandbox "Milestone 3 Split & Audit (nested pivot_root/seccomp_unotify)" testMilestone3SplitAndAudit
+    , skipSuiteIfSandboxed inSandbox "Split PKGBUILD & Audit (nested pivot_root/seccomp_unotify)" testMilestone3SplitAndAudit
     , testPhase2TangledIntegration
     , testPhase3And4SocialAndPublishing
     , testKlineConstraintIntegration inSandbox

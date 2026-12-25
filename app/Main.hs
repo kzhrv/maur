@@ -1597,7 +1597,7 @@ runUpgrade cfg0 uo = do
       scope = cfSourceScope fl
       srcs  = effectiveSources scope cfg
 
-  -- Phase 0: Official repo sync first (prevents partial upgrades!)
+  -- Step 1: Official repo sync first (prevents partial upgrades!)
   when (not (uoAurOnly uo) && scope == ScopeDefault) $ do
     let syncCmd = if uoForceRefresh uo then "-Syyu" else "-Syu"
     if cfDryRun fl
@@ -1615,14 +1615,14 @@ runUpgrade cfg0 uo = do
   let boundTangledNames = Set.fromList [nm | (nm, b) <- Map.toList (bsPackages bindings), pbSourceKind b == "tangled"]
       aurForeignPkgs    = filter (\ip -> not (Set.member (ipName ip) boundTangledNames)) foreignPkgs
 
-  -- Phase 1a: Check bound Tangled packages
+  -- Check bound Tangled packages
   tangledUpdates <- if "tangled" `elem` srcs
     then do
       when (not (Set.null boundTangledNames)) $ TIO.putStrLn ":: Checking bound Tangled packages for updates..."
       detectTangledUpdates cfg installedMap bindings
     else pure []
 
-  -- Phase 1b: Check classic AUR foreign packages
+  -- Check classic AUR foreign packages
   (outdated, vcsMap, oods, dropped) <- if "aur" `elem` srcs
     then do
       TIO.putStrLn ":: Checking AUR for updates..."
@@ -2427,7 +2427,7 @@ resolveRequestedTargets cfg fl _scope srcs bindings = go [] [] Map.empty
           _ -> die ("unsupported target reference: " <> raw)
 
 -- ---------------------------------------------------------------------------
--- Phase 3: Native social participation (`vote`, `unvote`, `feedback`)
+-- Native social participation (`vote`, `unvote`, `feedback`)
 
 resolveTangledOrBound :: MaurConfig -> CommonFlags -> Text -> IO TangledResolvedRepo
 resolveTangledOrBound cfg fl rawRef = do
@@ -2583,7 +2583,7 @@ runFeedbackSetupAction cfg fl mTitle mTicket resume = do
   TIO.putStrLn "  -> Commit and push your recipe changes to publish the feedback_uri."
 
 -- ---------------------------------------------------------------------------
--- Phase 4: Maintainer publishing (`auth setup-git`, `init`, `pull`, `push`)
+-- Maintainer publishing (`auth setup-git`, `init`, `pull`, `push`)
 
 extractHostFromUrl :: Text -> Maybe Text
 extractHostFromUrl raw =
