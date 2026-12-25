@@ -9,6 +9,8 @@ module Maur.Cli
   , defaultInitOpts
   , PushOpts (..)
   , defaultPushOpts
+  , BumpOpts (..)
+  , defaultBumpOpts
   , CommonFlags (..)
   , defaultCommonFlags
   , UpgradeOpts (..)
@@ -165,6 +167,27 @@ defaultPushOpts = PushOpts
   , poCommon       = defaultCommonFlags
   }
 
+-- | Options for @maur bump@.
+data BumpOpts = BumpOpts
+  { boVersion :: !(Maybe Text)
+  , boCheck   :: !Bool
+  , boForce   :: !Bool
+  , boDryRun  :: !Bool
+  , boDir     :: !(Maybe Text)
+  , boCommon  :: !CommonFlags
+  }
+  deriving (Eq, Show)
+
+defaultBumpOpts :: BumpOpts
+defaultBumpOpts = BumpOpts
+  { boVersion = Nothing
+  , boCheck   = False
+  , boForce   = False
+  , boDryRun  = False
+  , boDir     = Nothing
+  , boCommon  = defaultCommonFlags
+  }
+
 data CliAction
   = ActHelp
   | ActUpgrade !UpgradeOpts
@@ -186,6 +209,7 @@ data CliAction
   | ActInit !InitOpts                                -- ^ init [<name>] [--here] [--kbuild-only|--pkgbuild-only] ...
   | ActPull !CommonFlags !(Maybe Text) !(Maybe FilePath) -- ^ pull [<ref>] [dest]
   | ActPush !PushOpts                                -- ^ push [--create] [--dir <d>] [--regen-srcinfo] [--no-check]
+  | ActBump !BumpOpts                                -- ^ bump [<version>] [--check] [--force] [--dry-run] [--dir <d>]
   | ActInspect !FilePath
   | ActReview !CommonFlags !Text
   | ActReviewList
@@ -271,6 +295,7 @@ parseCliArgs ("feedback" : rest) = do
 parseCliArgs ("init" : rest) = parseInitArgs defaultInitOpts rest
 parseCliArgs ("pull" : rest) = parsePullArgs rest
 parseCliArgs ("push" : rest) = parsePushArgs defaultPushOpts rest
+parseCliArgs ("bump" : rest) = parseBumpArgs defaultBumpOpts rest
 parseCliArgs ["inspect", dir] = Right (ActInspect dir)
 parseCliArgs ("inspect" : _)  = Left "inspect expects a single directory path"
 parseCliArgs ["review", "--list"]            = Right ActReviewList
@@ -601,6 +626,32 @@ parsePushArgs opts (arg : xs)
   | Just k <- stripPrefix "--knot=" arg    = parsePushArgs opts { poKnot = Just (T.pack k) } xs
   | Just a <- stripPrefix "--account=" arg = parsePushArgs opts { poCommon = (poCommon opts) { cfAccount = Just (T.pack a) } } xs
   | otherwise                              = Left ("unknown push option: " <> T.pack arg)
+
+parseBumpArgs :: BumpOpts -> [String] -> Either Text CliAction
+parseBumpArgs opts [] = Right (ActBump opts)
+parseBumpArgs opts ("--check" : xs)     = parseBumpArgs opts { boCheck = True } xs
+parseBumpArgs opts ("--force" : xs)     = parseBumpArgs opts { boForce = True } xs
+parseBumpArgs opts ("--dry-run" : xs)   = parseBumpArgs opts { boDryRun = True } xs
+parseBumpArgs opts ("--dir" : d : xs)
+  | null d    = Left "--dir requires a relative package directory"
+  | otherwise = parseBumpArgs opts { boDir = Just (T.pack d) } xs
+parseBumpArgs opts ("--account" : a : xs)
+  | null a    = Left "--account requires a handle or DID"
+  | otherwise = parseBumpArgs opts { boCommon = (boCommon opts) { cfAccount = Just (T.pack a) } } xs
+parseBumpArgs opts ("--user" : a : xs)
+  | null a    = Left "--user requires a handle or DID"
+  | otherwise = parseBumpArgs opts { boCommon = (boCommon opts) { cfAccount = Just (T.pack a) } } xs
+parseBumpArgs opts (arg : xs)
+  | Just d <- stripPrefix "--dir=" arg, not (null d) =
+      parseBumpArgs opts { boDir = Just (T.pack d) } xs
+  | Just a <- stripPrefix "--account=" arg, not (null a) =
+      parseBumpArgs opts { boCommon = (boCommon opts) { cfAccount = Just (T.pack a) } } xs
+  | Just a <- stripPrefix "--user=" arg, not (null a) =
+      parseBumpArgs opts { boCommon = (boCommon opts) { cfAccount = Just (T.pack a) } } xs
+  | "-" `isPref` arg = Left ("unknown bump option: " <> T.pack arg)
+  | otherwise = case boVersion opts of
+      Nothing -> parseBumpArgs opts { boVersion = Just (T.pack arg) } xs
+      Just _  -> Left "bump expects at most one target version"
 
 extractSearchInfoFlags :: [String] -> Either Text (SourceScope, Maybe ColorMode, [String])
 extractSearchInfoFlags = go ScopeDefault Nothing []

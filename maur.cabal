@@ -55,6 +55,7 @@ library
     Maur.Tangled
     Maur.Github
     Maur.Forge
+    Maur.Bump
     Maur.Bindings
     Maur.Pacman
     Maur.Graph

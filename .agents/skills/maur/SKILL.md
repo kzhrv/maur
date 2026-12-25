@@ -43,6 +43,7 @@ description: >-
   maur -S      kzhrv.tngl.sh/kline        # installs deps via pacman, builds sandboxed, installs via pacman -U
   maur -G      gh:kzhrv/kline             # clone locally without installing
   maur sources list | verify | prune      # verify Tangled DIDs & GitHub permanent repo_id/owner_id
+  maur bump [--check|--dry-run] [<ver>]   # discover/bump upstream version from .nvchecker.toml (GitHub/Tangled/Git)
   ```
 - **Requires `maur auth login <handle>` (OAuth loopback or `--password`):**
   ```sh
@@ -106,6 +107,7 @@ rm -rf "$TMP"
 - Default knot is `knot1.tangled.sh`; `maur auth setup-git` wires `!maur-tangled git-credential` (with an empty `helper =` reset so global `credential.helper=store` never caches expired 240 s JWTs).
 - **`maur push` synchronizes all configured forge remotes by default** (`origin`, plus any `tangled`, `github`, and `aur` remotes, automatically excluding `upstream`). Narrow with `--only <remote>` or `--to <r1,r2>`, inspect with `--status` / `--dry-run`, and sync release tags with `--tags` (skipped on AUR, since `aurweb` rejects `refs/tags/*`).
 - **All-or-nothing pre-push gates** run before any remote is pushed: clean committed working tree, `KBUILD.kl` static `Verify` + boundedness, `.SRCINFO` freshness (for `PKGBUILD`), dual-recipe parity (version, arch, depends, makedepends, optdepends, provides, conflicts, sources, sha256sums, feedback_uri), `feedback_uri` Tangled DID authority, and **`aurweb` policy gates** when targeting AUR (SSH transport, `PKGBUILD`+`.SRCINFO`, matching `pkgbase`, flat tree with no subdirectories, blobs <= 250 KiB, allowed dotfiles only; always pushes `HEAD:master`).
+- **Automated upstream bumping (`maur bump`):** Add a standard `.nvchecker.toml` (`source = "github"`, `"tangled"`, or `"git"`, with `use_max_release`/`use_max_tag`/`use_annotated_only`, `include_regex`, `exclude_regex`, `prefix` — explicitly allowed by `aurweb`). Run `maur bump --check` to inspect upstream, `maur bump --dry-run` to preview rewrites, or `maur bump [<ver>]` to download into `$XDG_CACHE_HOME/maur/bump/<pkg>/`, verify GitHub `assets[].digest` / Tangled CIDv1 SHA-256 digests, resolve peeled `#commit=` OIDs, rewrite `KBUILD.kl` + `PKGBUILD` + `.SRCINFO` atomically in a staging dir, and enforce `kline check --bounded` + `bash -n` + `makepkg --verifysource` + dual-recipe parity before touching tracked files.
 - **Scaffold multi-forge repos:** `maur init <pkg> [--aur] [--github[=<owner>/<repo>]] [--no-tangled] [--local-only]`.
 - **Publish an existing repo (Tangled `origin` + optional GitHub `github` mirror):**
   ```sh

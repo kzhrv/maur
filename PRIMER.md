@@ -499,9 +499,36 @@ maur checkupdates --tangled                    # check updates for bound Tangled
 maur checkupdates --github                     # check updates & provenance drift for bound GitHub packages
 ```
 
-#### Maintainer Workflows: Dual Recipes & Synchronized `maur push`
+#### Maintainer Workflows: Upstream Bumping (`maur bump`), Dual Recipes & Synchronized `maur push`
 
 A package repository can ship `KBUILD.kl` alone, `PKGBUILD`+`.SRCINFO` alone, or **both together** (for flat AUR + Tangled repos). `maur` validates dual-recipe parity across `version`, `arch`, `depends`, `makedepends`, `optdepends`, `provides`, `conflicts`, `sources`, `sha256sums`, and `feedback_uri`.
+
+Add a standard `.nvchecker.toml` (explicitly allowed by `aurweb` and compatible with `nvchecker` / `pkgctl version check`) to enable automated upstream version discovery across **GitHub**, **Tangled**, and **Git** for both binary and source recipes:
+
+```toml
+[bb-desktop-bin]
+source = "github"                 # or "tangled" / "git"
+github = "get-bb/bb"              # or tangled = "owner/slug", git = "https://..."
+use_max_release = true            # or use_max_tag = true / use_latest_release = true
+include_regex = 'desktop-v[0-9]+\.[0-9]+\.[0-9]+'
+prefix = "desktop-v"
+```
+
+```sh
+# Check upstream vs local version without modifying files:
+maur bump --check
+
+# Preview planned version, tag, commit OID, and source rewrites:
+maur bump --dry-run
+
+# Discover latest upstream release (or bump to an explicit version), download into
+# $XDG_CACHE_HOME/maur/bump/<pkg>/, verify GitHub assets[].digest / Tangled CIDv1
+# SHA-256 digests, rewrite KBUILD.kl + PKGBUILD + .SRCINFO atomically, and verify
+# kline check --bounded, bash -n, makepkg --verifysource, and dual-recipe parity:
+maur bump
+maur bump 0.53.0
+maur bump --force                              # refresh checksums or allow downgrade/prerelease
+```
 
 ```sh
 # Scaffold a multi-forge package repository:
@@ -539,6 +566,7 @@ Before touching any remote, `maur push` enforces **all-or-nothing gates**:
 | [Maur.Aur](src/Maur/Aur.hs) / [Maur.Vcs](src/Maur/Vcs.hs) | AUR RPC v5 client, zero-exec `cgit` remote recipe inspection, `--devel` `git ls-remote` floating VCS prober |
 | [Maur.Tangled](src/Maur/Tangled.hs) / [Maur.Github](src/Maur/Github.hs) | Tangled ATProto/knot bridge (`maur-tangled`) and pure-Haskell GitHub REST/raw consumer (`repo_id`/`owner_id` provenance, code/repo search) |
 | [Maur.Forge](src/Maur/Forge.hs) | Multi-forge remote classifier (`ForgeTangled`/`ForgeGithub`/`ForgeAur`), `aurweb` tree policy gates, refspec/tag planner & sync status |
+| [Maur.Bump](src/Maur/Bump.hs) | `.nvchecker.toml` parser (`github`/`tangled`/`git`), linear-time regex & Arch `vercmp`, GitHub/Tangled CIDv1 digest verification, and preservative `KBUILD.kl`/`PKGBUILD` rewriters |
 | [Maur.Pacman](src/Maur/Pacman.hs) / [Maur.Graph](src/Maur/Graph.hs) | `pacman` / `vercmp` queries, unified multi-forge topological dependency solver, dependency `/opt/*` derivation |
 | [Maur.Sandbox](src/Maur/Sandbox.hs) | Polymorphic `kline` `Prefix` sandboxes (`fetch`, `prepare`, `build`, `package`, `tidy`, `pack`) with `pivot_root`, `pid_ns` + private `/proc`, Landlock & composable `seccomp_deny` |
 | [Maur.Kbuild](src/Maur/Kbuild.hs) / [Maur.Pipeline](src/Maur/Pipeline.hs) | `KBUILD.kl` `autoPrepareProg`, UTF-8-safe `.MTREE` + `.pkg.tar.zst` `packArchiveProg`, and full stage pipelines |
@@ -554,6 +582,7 @@ Before touching any remote, `maur push` enforces **all-or-nothing gates**:
 | `$XDG_CACHE_HOME/maur/packages/<base>` | Cached classic AUR git clones & build working directories |
 | `$XDG_CACHE_HOME/maur/packages/{tangled,github}/` | Shared read-only git clones for Tangled and GitHub repositories |
 | `$XDG_CACHE_HOME/maur/work/<sourceKey>` | Zero-TOCTOU materialized `git archive` build worktrees for Tangled/GitHub |
+| `$XDG_CACHE_HOME/maur/bump/<pkgbase>` | Isolated download cache used by `maur bump` (keeps recipe git trees clean) |
 | `$XDG_STATE_HOME/maur/bindings.json` | Installed Tangled (`did:plc:...`) & GitHub (`repo_id`/`owner_id`) provenance bindings |
 | `$XDG_STATE_HOME/maur/tangled/accounts.json` | Isolated Tangled ATProto OAuth / app-password sessions |
 | `$XDG_STATE_HOME/maur/caps/<sourceKey>.kl` | Per-package persisted capability overrides (manual or from `--step`) |
@@ -584,6 +613,7 @@ maur feedback [list|post|setup] <ref>        # cross-forge canonical feedback th
 maur init [<name>] [--here] [--aur] [--github[=<o/r>]] [--no-tangled] [--local-only]
 maur pull [<ref>] [dest]
 maur push [--to <r,...>|--only <r>] [--tags] [--status] [--dry-run] [--regen-srcinfo]
+maur bump [<ver>] [--check] [--dry-run] [--force] [--dir <d>]
 maur pack <recipe-dir> <staging-pkgdir> [out.pkg.tar.zst]
 maur config | checkupdates [--devel] [--aur|--tangled|--github] | clean [--all] [--dry-run] | completions bash|zsh|fish
 ```

@@ -41,7 +41,29 @@ import Maur.Bindings
   , upsertBindings
   )
 import Maur.Cache (cleanPackageCache, prepareSharedCacheMounts, seedPublicKeyring)
-import Maur.Cli (CliAction (..), CommonFlags (..), InitOpts (..), PushOpts (..), SourceScope (..), SourcesOp (..), UpgradeOpts (..), defaultCommonFlags, defaultInitOpts, defaultPushOpts, defaultUpgradeOpts, parseCliArgs)
+import Maur.Bump
+  ( GithubCheckMode (..)
+  , NvCheckerEntry (..)
+  , NvSource (..)
+  , UpstreamRelease (..)
+  , cidV1Sha256Hex
+  , compareArchVersion
+  , decodeGithubReleasesJson
+  , decodeTangledListTagsJson
+  , detectPkgbuildChecksumKind
+  , parseGitLsRemoteTags
+  , parseNvCheckerToml
+  , regexFullMatch
+  , replacePairs
+  , rewriteKbuildMeta
+  , rewritePkgbuildChecksums
+  , rewritePkgbuildVersion
+  , rewriteSourceEntry
+  , selectBestRelease
+  , selectNvEntry
+  , verifyAssetDigest
+  )
+import Maur.Cli (BumpOpts (..), CliAction (..), CommonFlags (..), InitOpts (..), PushOpts (..), SourceScope (..), SourcesOp (..), UpgradeOpts (..), defaultBumpOpts, defaultCommonFlags, defaultInitOpts, defaultPushOpts, defaultUpgradeOpts, parseCliArgs)
 import Maur.Completions (ShellKind (..), parseShellKind, renderCompletions)
 import Maur.Config
   ( ColorMode (..)
@@ -253,6 +275,7 @@ import Maur.Tangled
 import Maur.Xdata
   ( XdataResult (..)
   , checkDualRecipeParityMeta
+  , checkLocalDualRecipeParity
   , extractFeedbackUriRepoDid
   , parsePkgbuildXdata
   , upsertKbuildFeedbackMeta
@@ -3572,6 +3595,374 @@ testGithubAndAurInspectParity = do
   pure [rGhRefs, rGhDec, rRecipes, rProv]
 
 -- ---------------------------------------------------------------------------
+-- Upstream version discovery (.nvchecker.toml) & atomic recipe bumping
+
+testBumpAndNvChecker :: IO [TestResult]
+testBumpAndNvChecker = do
+  -- 1. CLI parsing for `maur bump`
+  rCli <- assertEq "CLI parses maur bump flags, explicit version, and rejects extras"
+    ( Right (ActBump defaultBumpOpts)
+    , Right (ActBump defaultBumpOpts { boCheck = True })
+    , Right (ActBump defaultBumpOpts { boVersion = Just "0.53.0", boForce = True, boDryRun = True, boDir = Just "sub" })
+    , True
+    )
+    ( parseCliArgs ["bump"]
+    , parseCliArgs ["bump", "--check"]
+    , parseCliArgs ["bump", "--force", "--dry-run", "--dir=sub", "0.53.0"]
+    , either (const True) (const False) (parseCliArgs ["bump", "0.53.0", "0.54.0"])
+    )
+
+  -- 2. .nvchecker.toml parser (github / tangled / git) & section selection
+  let tomlSample = T.unlines
+        [ "[__config__]"
+        , "oldver = \"old.json\""
+        , ""
+        , "# Desktop AppImage / source package"
+        , "[bb-desktop-bin]"
+        , "source = \"github\""
+        , "github = \"get-bb/bb\""
+        , "use_max_release = true"
+        , "include_regex = 'desktop-v[0-9]+\\.[0-9]+\\.[0-9]+'"
+        , "prefix = \"desktop-v\""
+        , ""
+        , "[kline]"
+        , "source = \"tangled\""
+        , "tangled = \"kzhrv.tngl.sh/kline\""
+        , "use_annotated_only = true"
+        , "include_regex = '^v\\d+\\.\\d+\\.\\d+$'"
+        , "prefix = \"v\""
+        , ""
+        , "[my-git-pkg]"
+        , "source = \"git\""
+        , "git = \"https://example.org/org/repo.git\""
+        , "exclude_regex = '.*-(alpha|beta|rc).*'"
+        , "prefix = \"v\""
+        ]
+  rToml <- assertEq ".nvchecker.toml parses github, tangled, and git entries and selects by pkgbase"
+    ( Right
+        ( NvGithub "get-bb/bb" GhMaxRelease False
+        , Just "desktop-v"
+        , NvTangled "kzhrv.tngl.sh/kline" True
+        , NvGit "https://example.org/org/repo.git"
+        )
+    )
+    ( do
+        es <- parseNvCheckerToml tomlSample
+        e1 <- selectNvEntry "bb-desktop-bin" es
+        e2 <- selectNvEntry "kline" es
+        e3 <- selectNvEntry "my-git-pkg" es
+        Right (nveSource e1, nvePrefix e1, nveSource e2, nveSource e3)
+    )
+
+  -- 3. Linear-time regex full-string matcher & pure Arch vercmp cross-checked against live vercmp(8)
+  let regexCases =
+        [ (regexFullMatch "desktop-v[0-9]+\\.[0-9]+\\.[0-9]+" "desktop-v0.52.0", Right True)
+        , (regexFullMatch "desktop-v[0-9]+\\.[0-9]+\\.[0-9]+" "desktop-v0.52.0-rc1", Right False)
+        , (regexFullMatch "^v\\d+\\.\\d+\\.\\d+$" "v0.2.0", Right True)
+        , (regexFullMatch ".*-(alpha|beta|rc).*" "v1.2.3-rc2", Right True)
+        , (regexFullMatch ".*-(alpha|beta|rc).*" "v1.2.3", Right False)
+        , (regexFullMatch "v[0-9]{1,2}\\.[0-9]{2}" "v9.05", Right True)
+        , (regexFullMatch "v[0-9]{1,2}\\.[0-9]{2}" "v100.05", Right False)
+        ]
+      verPairs =
+        [ ("0.52.0", "0.53.0")
+        , ("0.10.0", "0.9.0")
+        , ("1.0a", "1.0")
+        , ("1.0.a", "1.0")
+        , ("1.0.1", "1.0")
+        , ("1:0.1", "2.0")
+        , ("1.0-1", "1.0-2")
+        , ("1.0-1", "1.0")
+        , ("0.52.0", "0.52.0")
+        ]
+  liveVercmp <- mapM (\(a, b) -> do
+    (ec, out, _) <- readProcessWithExitCode "vercmp" [T.unpack a, T.unpack b] ""
+    let ordLive = case (ec, reads (T.unpack (T.strip (T.pack out)))) of
+          (ExitSuccess, [(n :: Int, "")]) -> compare n 0
+          _                               -> EQ
+    pure (a, b, ordLive, compareArchVersion a b)) verPairs
+  rRegexVer <- assertEq "pure regexFullMatch and compareArchVersion match vercmp(8)"
+    (True, True)
+    ( all (uncurry (==)) regexCases
+    , all (\(_, _, o1, o2) -> o1 == o2) liveVercmp
+    )
+
+  -- 4. GitHub releases JSON, Tangled listTags + CIDv1 SHA-256 decoder, git ls-remote peeled tags, and selectBestRelease
+  let ghRelJson = T.unlines
+        [ "["
+        , "  {\"tag_name\":\"desktop-v0.53.0\",\"draft\":true,\"prerelease\":false,\"assets\":[]},"
+        , "  {\"tag_name\":\"desktop-v0.52.1\",\"draft\":false,\"prerelease\":true,\"assets\":[]},"
+        , "  {\"tag_name\":\"android-v1.9.0\",\"draft\":false,\"prerelease\":false,\"assets\":[]},"
+        , "  {\"tag_name\":\"desktop-v0.52.0\",\"draft\":false,\"prerelease\":false,\"assets\":["
+        , "    {\"name\":\"bb-0.52.0-x86_64.AppImage\",\"digest\":\"sha256:0af5d80067a4ff667a585893dde7cf04a02b620edd732e186ec497d79a06cc87\"}"
+        , "  ]},"
+        , "  {\"tag_name\":\"desktop-v0.51.0\",\"draft\":false,\"prerelease\":false,\"assets\":[]}"
+        , "]"
+        ]
+      -- Construct a real CIDv1 raw+sha2-256 for "hello tangled" (bafkrei...):
+      -- sha256("hello tangled") = 3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea -> let's compute via sha256Hex and check round-trip
+      -- Using known CIDv1 raw+sha2-256 of empty bytes "" (e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855):
+      -- 0x01 0x55 0x12 0x20 + e3b0...b855 = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+      emptyCid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+      emptySha = sha256Hex ""
+      tangledTagsJson = T.unlines
+        [ "{\"tags\":["
+        , "  {\"name\":\"v0.1.0\",\"oid\":\"1111111111111111111111111111111111111111\",\"annotation\":null},"
+        , "  {\"name\":\"v0.2.0\",\"oid\":\"2222222222222222222222222222222222222222\","
+        , "   \"annotation\":{\"oid\":\"aaaa\",\"message\":\"release 0.2.0\"},"
+        , "   \"artifacts\":[{\"uri\":\"at://did:plc:repo1/org.tangled.repo.artifact/1\","
+        , "     \"value\":{\"name\":\"tool-0.2.0-x86_64.tar.gz\","
+        , "       \"artifact\":{\"$type\":\"blob\",\"ref\":{\"$link\":\"" <> emptyCid <> "\"}}}}]}"
+        , "]}"
+        ]
+      lsRemoteSample = T.unlines
+        [ "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111\trefs/tags/v0.2.0"
+        , "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222\trefs/tags/v0.2.0^{}"
+        , "cccc3333cccc3333cccc3333cccc3333cccc3333\trefs/tags/v0.1.0"
+        ]
+      eGhPicked = do
+        es <- parseNvCheckerToml tomlSample
+        nv <- selectNvEntry "bb-desktop-bin" es
+        rs <- decodeGithubReleasesJson False ghRelJson
+        selectBestRelease nv [(t, Nothing, d, Map.empty) | (t, d) <- rs] "github:get-bb/bb"
+      eTangledPicked = do
+        es <- parseNvCheckerToml tomlSample
+        nv <- selectNvEntry "kline" es
+        ts <- decodeTangledListTagsJson "did:plc:repo1" True tangledTagsJson
+        selectBestRelease nv [(nm, Just oid, digs, blobs) | (nm, oid, digs, blobs) <- ts] "tangled:kzhrv.tngl.sh/kline"
+  rDec <- assertEq "GitHub releases, Tangled listTags + CIDv1 SHA-256, and peeled git ls-remote tags decode and filter cleanly"
+    ( Right ("0.52.0", "desktop-v0.52.0", Just "0af5d80067a4ff667a585893dde7cf04a02b620edd732e186ec497d79a06cc87")
+    , Just emptySha
+    , Right ("0.2.0", Just "2222222222222222222222222222222222222222", Just emptySha, Just ("https://tangled.org/blob/did:plc:repo1/" <> emptyCid))
+    , [("v0.1.0", "cccc3333cccc3333cccc3333cccc3333cccc3333"), ("v0.2.0", "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222")]
+    )
+    ( (\r -> (urVersion r, urTagName r, Map.lookup "bb-0.52.0-x86_64.AppImage" (urAssetDigests r))) <$> eGhPicked
+    , cidV1Sha256Hex emptyCid
+    , (\r -> (urVersion r, urCommitOid r, Map.lookup "tool-0.2.0-x86_64.tar.gz" (urAssetDigests r), Map.lookup "tool-0.2.0-x86_64.tar.gz" (urAssetBlobs r))) <$> eTangledPicked
+    , parseGitLsRemoteTags lsRemoteSample
+    )
+
+  -- 5. Pure source, KBUILD.kl, and PKGBUILD rewriters for binary assets, source tarballs, git #commit=, and Tangled CID blobs
+  let oldCommit = "1111111111111111111111111111111111111111"
+      newCommit = "9999999999999999999999999999999999999999"
+      blobMap   = Map.singleton "tool-0.2.0-x86_64.tar.gz" ("https://tangled.org/blob/did:plc:repo1/" <> emptyCid)
+      srcBin    = rewriteSourceEntry "0.52.0" "0.53.0" "desktop-v0.52.0" "desktop-v0.53.0" Nothing Map.empty
+                    "bb-0.52.0-x86_64.AppImage::https://github.com/get-bb/bb/releases/download/desktop-v0.52.0/bb-0.52.0-x86_64.AppImage"
+      srcTar    = rewriteSourceEntry "0.52.0" "0.53.0" "desktop-v0.52.0" "desktop-v0.53.0" Nothing Map.empty
+                    "bb-desktop-0.52.0.tar.gz::https://github.com/get-bb/bb/archive/refs/tags/desktop-v0.52.0.tar.gz"
+      srcGit    = rewriteSourceEntry "0.52.0" "0.53.0" "desktop-v0.52.0" "desktop-v0.53.0" (Just newCommit) Map.empty
+                    ("bb::git+https://github.com/get-bb/bb.git#commit=" <> oldCommit)
+      srcBlob   = rewriteSourceEntry "0.1.0" "0.2.0" "v0.1.0" "v0.2.0" Nothing blobMap
+                    "tool-0.1.0-x86_64.tar.gz::https://tangled.org/blob/did:plc:repo1/bafkreioldcid"
+      kbOrig = T.unlines
+        [ "meta {"
+        , "  name        = \"bb-desktop-bin\""
+        , "  version     = \"0.52.0\""
+        , "  release     = 2"
+        , "  provides    = [\"bb-desktop=0.52.0\"]"
+        , "  noextract   = [\"bb-0.52.0-x86_64.AppImage\"]"
+        , "  sources     = ["
+        , "    \"bb-0.52.0-x86_64.AppImage::https://github.com/get-bb/bb/releases/download/desktop-v0.52.0/bb-0.52.0-x86_64.AppImage\","
+        , "    \"bb-desktop-0.52.0-LICENSE::https://raw.githubusercontent.com/get-bb/bb/desktop-v0.52.0/LICENSE\""
+        , "  ]"
+        , "  sha256sums  = ["
+        , "    \"aaaa\","
+        , "    \"bbbb\""
+        , "  ]"
+        , "}"
+        , "entry build { echo \"ok\" }"
+        ]
+      eKbNew = rewriteKbuildMeta "0.52.0" "0.53.0" "desktop-v0.52.0" "desktop-v0.53.0" Nothing Map.empty ["cccc", "dddd"] kbOrig
+      pbOrig = T.unlines
+        [ "pkgname=bb-desktop-src"
+        , "pkgver=0.52.0"
+        , "pkgrel=3"
+        , "_commit='" <> oldCommit <> "'"
+        , "source=(\"bb::git+https://github.com/get-bb/bb.git#commit=${_commit}\")"
+        , "sha256sums=('OLD1'"
+        , "            'OLD2')"
+        ]
+      pbNew = rewritePkgbuildChecksums (detectPkgbuildChecksumKind "x86_64" pbOrig) ["SKIP"]
+                (rewritePkgbuildVersion "0.53.0" (Just newCommit) pbOrig)
+  rRewrite <- assertEq "source, KBUILD.kl, and PKGBUILD rewriters handle -bin, -src tarball, git #commit=, and Tangled CID blobs"
+    ( "bb-0.53.0-x86_64.AppImage::https://github.com/get-bb/bb/releases/download/desktop-v0.53.0/bb-0.53.0-x86_64.AppImage"
+    , "bb-desktop-0.53.0.tar.gz::https://github.com/get-bb/bb/archive/refs/tags/desktop-v0.53.0.tar.gz"
+    , "bb::git+https://github.com/get-bb/bb.git#commit=" <> newCommit
+    , "tool-0.2.0-x86_64.tar.gz::https://tangled.org/blob/did:plc:repo1/" <> emptyCid
+    , Right (True, True, True, True, True)
+    , (True, True, True, True)
+    , "v1.1.0/1.1.0"
+    )
+    ( srcBin
+    , srcTar
+    , srcGit
+    , srcBlob
+    , (\t -> ( "version     = \"0.53.0\"" `T.isInfixOf` t
+             , "release     = 1" `T.isInfixOf` t
+             , "bb-desktop=0.53.0" `T.isInfixOf` t
+             , "bb-0.53.0-x86_64.AppImage" `T.isInfixOf` t
+             , "\"cccc\"" `T.isInfixOf` t && "\"dddd\"" `T.isInfixOf` t
+             )) <$> eKbNew
+    , ( "pkgver=0.53.0" `T.isInfixOf` pbNew
+      , "pkgrel=1" `T.isInfixOf` pbNew
+      , ("_commit='" <> newCommit <> "'") `T.isInfixOf` pbNew
+      , "sha256sums=('SKIP')" `T.isInfixOf` pbNew
+      )
+    , replacePairs [("v1.0", "v1.1.0"), ("1.0", "1.1.0")] "v1.0/1.0"
+    )
+
+  -- 6. End-to-end live `maur bump` against local upstream git repo (dual KBUILD.kl + PKGBUILD + .SRCINFO) + digest mismatch fail-closed test
+  p <- getProcessID
+  let tmp      = "/tmp/maur-bump-test-" <> show p
+      upDir    = tmp </> "upstream"
+      pkgDir   = tmp </> "pkg"
+      xdgCfg   = tmp </> "xdg-cfg"
+      xdgCache = tmp </> "xdg-cache"
+      xdgState = tmp </> "xdg-state"
+  createDirectoryIfMissing True upDir
+  createDirectoryIfMissing True pkgDir
+  gitRun upDir ["init", "-q", "-b", "main"]
+  gitRun upDir ["config", "user.email", "t@t"]
+  gitRun upDir ["config", "user.name", "t"]
+  writeFile (upDir </> "README") "v0.1.0\n"
+  gitRun upDir ["add", "."]
+  gitRun upDir ["commit", "-q", "-m", "v0.1.0"]
+  (_, oid1Raw, _) <- readProcessWithExitCode "git" ["-C", upDir, "rev-parse", "HEAD"] ""
+  let oid1 = T.strip (T.pack oid1Raw)
+  gitRun upDir ["tag", "-a", "v0.1.0", "-m", "release 0.1.0"]
+  writeFile (upDir </> "README") "v0.2.0\n"
+  gitRun upDir ["add", "."]
+  gitRun upDir ["commit", "-q", "-m", "v0.2.0"]
+  (_, oid2Raw, _) <- readProcessWithExitCode "git" ["-C", upDir, "rev-parse", "HEAD"] ""
+  let oid2 = T.strip (T.pack oid2Raw)
+  gitRun upDir ["tag", "-a", "v0.2.0", "-m", "release 0.2.0"]
+  gitRun upDir ["tag", "v0.2.1-rc1"]
+
+  writeFile (pkgDir </> "extra.txt") "local-payload\n"
+  let localSha = sha256Hex "local-payload\n"
+  writeFile (pkgDir </> ".nvchecker.toml") $ unlines
+    [ "[demo-src]"
+    , "source = \"git\""
+    , "git = \"" <> upDir <> "\""
+    , "include_regex = 'v[0-9]+\\.[0-9]+\\.[0-9]+'"
+    , "prefix = \"v\""
+    ]
+  writeFile (pkgDir </> "KBUILD.kl") $ unlines
+    [ "meta {"
+    , "  name        = \"demo-src\""
+    , "  version     = \"0.1.0\""
+    , "  release     = 2"
+    , "  description = \"Demo source package\""
+    , "  url         = \"https://example.org/demo-src\""
+    , "  arch        = [\"any\"]"
+    , "  license     = [\"MIT\"]"
+    , "  depends     = []"
+    , "  makedepends = [\"git\"]"
+    , "  sources     = ["
+    , "    \"demo::git+" <> upDir <> "#commit=" <> T.unpack oid1 <> "\","
+    , "    \"extra.txt\""
+    , "  ]"
+    , "  sha256sums  = ["
+    , "    \"SKIP\","
+    , "    \"" <> T.unpack localSha <> "\""
+    , "  ]"
+    , "}"
+    , "entry build { echo \"ok\" }"
+    ]
+  writeFile (pkgDir </> "PKGBUILD") $ unlines
+    [ "pkgname=demo-src"
+    , "pkgver=0.1.0"
+    , "pkgrel=2"
+    , "pkgdesc='Demo source package'"
+    , "arch=('any')"
+    , "url='https://example.org/demo-src'"
+    , "license=('MIT')"
+    , "depends=()"
+    , "makedepends=('git')"
+    , "_commit='" <> T.unpack oid1 <> "'"
+    , "source=("
+    , "  \"demo::git+" <> upDir <> "#commit=${_commit}\""
+    , "  'extra.txt'"
+    , ")"
+    , "sha256sums=('SKIP'"
+    , "            '" <> T.unpack localSha <> "')"
+    , "package() { true; }"
+    ]
+  (ecSi0, siOut0, _) <- readCreateProcessWithExitCode ((proc "makepkg" ["--printsrcinfo"]) { cwd = Just pkgDir }) ""
+  when (ecSi0 /= ExitSuccess) (error "makepkg --printsrcinfo failed in bump test")
+  writeFile (pkgDir </> ".SRCINFO") siOut0
+
+  -- Test fail-closed upstream digest verification (match, mismatch, and URL asset match)
+  let digsMap = Map.singleton "bb-0.53.0-x86_64.AppImage" emptySha
+      mismatchBlocked =
+        verifyAssetDigest digsMap "bb-0.53.0-x86_64.AppImage"
+          "https://github.com/get-bb/bb/releases/download/desktop-v0.53.0/bb-0.53.0-x86_64.AppImage"
+          emptySha == Right True
+        && verifyAssetDigest digsMap "alias.AppImage"
+             "https://github.com/get-bb/bb/releases/download/desktop-v0.53.0/bb-0.53.0-x86_64.AppImage"
+             emptySha == Right True
+        && verifyAssetDigest digsMap "LICENSE"
+             "https://raw.githubusercontent.com/get-bb/bb/desktop-v0.53.0/LICENSE"
+             localSha == Right False
+        && case verifyAssetDigest digsMap "bb-0.53.0-x86_64.AppImage"
+                  "https://github.com/get-bb/bb/releases/download/desktop-v0.53.0/bb-0.53.0-x86_64.AppImage"
+                  localSha of
+             Left err -> "upstream release digest mismatch" `T.isInfixOf` err
+             Right _  -> False
+
+  -- Locate compiled `maur` executable beside the test executable
+  exeSelf <- getExecutablePath
+  let distRoot = takeDirectory (takeDirectory (takeDirectory (takeDirectory (takeDirectory exeSelf))))
+      maurBin  = distRoot </> "x" </> "maur" </> "build" </> "maur" </> "maur"
+  hasMaurBin <- doesFileExist maurBin
+  baseEnv <- filter (\(k, _) -> k `notElem` ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"]) <$> getEnvironment
+  let runMaurIn dir args =
+        let cp = (proc maurBin args)
+              { cwd = Just dir
+              , env = Just (("XDG_CONFIG_HOME", xdgCfg) : ("XDG_CACHE_HOME", xdgCache) : ("XDG_STATE_HOME", xdgState) : baseEnv)
+              }
+        in readCreateProcessWithExitCode cp ""
+
+  rLive <- if not hasMaurBin
+    then pure (Skip "live maur bump against local git upstream" ("maur binary not found at " <> maurBin))
+    else do
+      (ecChk, outChk, _) <- runMaurIn pkgDir ["bump", "--check"]
+      (ecDry, outDry, _) <- runMaurIn pkgDir ["bump", "--dry-run"]
+      kbAfterDry <- readFile (pkgDir </> "KBUILD.kl")
+      (ecBmp, outBmp, errBmp) <- runMaurIn pkgDir ["bump"]
+      kbAfterBmp <- readFile (pkgDir </> "KBUILD.kl")
+      pbAfterBmp <- readFile (pkgDir </> "PKGBUILD")
+      siAfterBmp <- readFile (pkgDir </> ".SRCINFO")
+      (ecAgain, outAgain, _) <- runMaurIn pkgDir ["bump"]
+      (ecDown, _, _) <- runMaurIn pkgDir ["bump", "0.1.0"]
+      pWarns <- checkLocalDualRecipeParity "x86_64" pkgDir
+      assertEq "live maur bump updates dual KBUILD.kl + PKGBUILD + .SRCINFO cleanly, enforces parity, and refuses downgrades"
+        ( ExitSuccess, True
+        , ExitSuccess, True
+        , ExitSuccess, ""
+        , True, True, True, True
+        , ExitSuccess, True
+        , True
+        , []
+        , True
+        )
+        ( ecChk, "0.1.0 -> 0.2.0" `isInfixOf` outChk
+        , ecDry, "0.1.0" `isInfixOf` kbAfterDry && not ("0.2.0" `isInfixOf` kbAfterDry) && "dry-run" `isInfixOf` outDry
+        , ecBmp, if ecBmp == ExitSuccess then "" else outBmp <> errBmp
+        , ("0.2.0" `isInfixOf` kbAfterBmp) && (T.unpack oid2 `isInfixOf` kbAfterBmp)
+        , ("pkgver=0.2.0" `isInfixOf` pbAfterBmp) && ("pkgrel=1" `isInfixOf` pbAfterBmp) && (T.unpack oid2 `isInfixOf` pbAfterBmp)
+        , ("pkgver = 0.2.0" `isInfixOf` siAfterBmp) && (T.unpack oid2 `isInfixOf` siAfterBmp)
+        , "Updated demo-src 0.1.0-2 -> 0.2.0-1" `isInfixOf` outBmp
+        , ecAgain, "already up to date" `isInfixOf` outAgain
+        , ecDown /= ExitSuccess
+        , pWarns
+        , mismatchBlocked
+        )
+
+  removeDirectoryRecursive tmp
+  pure [rCli, rToml, rRegexVer, rDec, rRewrite, rLive]
+
+-- ---------------------------------------------------------------------------
 -- Main
 
 main :: IO ()
@@ -3600,6 +3991,7 @@ main = do
     , testKlineConstraintIntegration inSandbox
     , testMultiForgeSync
     , testGithubAndAurInspectParity
+    , testBumpAndNvChecker
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]

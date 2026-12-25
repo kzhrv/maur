@@ -21,7 +21,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Numeric (showFFloat)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, findExecutable, getCurrentDirectory, listDirectory)
+import System.Directory (canonicalizePath, copyFile, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, findExecutable, getCurrentDirectory, listDirectory, removeDirectoryRecursive)
 import System.Environment (getArgs, getEnvironment, lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath (takeFileName, (</>))
@@ -33,6 +33,7 @@ import Kline.Backend.Posix (Posix, runPosix)
 import Kline.Backend.Verify (VerifySummary (..), verifyReport)
 import Kline.Frontend.Check (CheckedModule (..))
 import Kline.Frontend.Lower (lowerScript)
+import Kline.Frontend.Meta (metaText, metaTextList)
 import Kline.Frontend.Span (formatDiag)
 import Kline.Hooks (loadModuleFile)
 
@@ -53,7 +54,8 @@ import Maur.Bindings
   )
 import Maur.Cache (cleanPackageCache, cleanPkgArtifacts, prepareSharedCacheMounts, resolveHostGnupgDir, seedPublicKeyring)
 import Maur.Cli
-  ( CliAction (..)
+  ( BumpOpts (..)
+  , CliAction (..)
   , CommonFlags (..)
   , InitOpts (..)
   , PushOpts (..)
@@ -62,6 +64,23 @@ import Maur.Cli
   , UpgradeOpts (..)
   , defaultCommonFlags
   , parseCliArgs
+  )
+import Maur.Bump
+  ( ChecksumKind (..)
+  , NvCheckerEntry (..)
+  , NvSource (..)
+  , UpstreamRelease (..)
+  , compareArchVersion
+  , detectPkgbuildChecksumKind
+  , downloadAndVerifySources
+  , parseNvCheckerToml
+  , resolveGithubTagCommitOid
+  , resolveUpstreamRelease
+  , rewriteKbuildMeta
+  , rewritePkgbuildChecksums
+  , rewritePkgbuildVersion
+  , rewriteSourceEntry
+  , selectNvEntry
   )
 import Maur.Completions (renderCompletions)
 import Maur.Config
@@ -120,7 +139,7 @@ import Maur.Graph
   , resolveDepEnv
   , tangledRecipeToMeta
   )
-import Maur.Kbuild (defaultPkgArchivePath, packArchiveProg, renderPkgInfo)
+import Maur.Kbuild (SourceSpec (..), defaultPkgArchivePath, packArchiveProg, parseSourceSpec, renderPkgInfo)
 import Maur.Ledger
   ( BuildReceipt (..)
   , BuildStepTrace (..)
@@ -227,7 +246,8 @@ import Maur.Source
   , sourceWorkDir
   , tangledCloneDir
   )
-import Maur.SrcInfo (DepSpec (..), SrcInfo (..), parseDepSpec, parseSrcInfo, renderDepSpec)
+import Maur.SrcInfo (ChecksumAlgo (..), DepSpec (..), SrcInfo (..), parseDepSpec, parseSrcInfo, renderDepSpec)
+import Maur.SrcInfo qualified as SI
 import Maur.Tangled
   ( TangledAccountEntry (..)
   , TangledAuthStatus (..)
@@ -309,6 +329,8 @@ usage = unlines
   , "  maur pull [<ref>] [dest]             Fast-forward pull with hygiene checks or clone push-ready"
   , "  maur push [--to <r,...>|--only <r>] [--tags] [--status] [--dry-run] [--create] [--regen-srcinfo] [--no-check]"
   , "                                       Verify KBUILD.kl/.SRCINFO/parity/aurweb gates and sync-push across all forges"
+  , "  maur bump [<ver>] [--check] [--dry-run] [--force] [--dir <d>]"
+  , "                                       Discover or bump upstream version via .nvchecker.toml (GitHub/Tangled/Git)"
   , "  maur review [flags] <ref>            Inspect/diff (hiding .SRCINFO), run configured reviewers, and approve"
   , "  maur review --list                   List reviewed package commit watermarks"
   , "  maur review --history [-p] [--plan] [--builds] <pkg>"
@@ -2112,6 +2134,9 @@ main = do
     ActPush opts ->
       runPushAction (applyCommonFlags (poCommon opts) cfg0) opts
 
+    ActBump opts ->
+      runBumpAction (applyCommonFlags (boCommon opts) cfg0) opts
+
     ActInspect target -> do
       parsed <- classifyTargetRef (T.pack target) >>= either (dieCode 2) pure
       let printLocalInspect dir = do
@@ -3409,3 +3434,271 @@ runPushAction cfg opts = do
             else
               TIO.putStrLn ("  -> Skipping --tags on " <> grName r <> " [aur] (aurweb rejects refs/tags/*).")
       TIO.putStrLn ("==> Push complete (" <> T.intercalate ", " (map grName targets) <> ").")
+
+-- ---------------------------------------------------------------------------
+-- Upstream version discovery & atomic recipe bumping (`maur bump`)
+
+nvcheckerHint :: Text
+nvcheckerHint = T.unlines
+  [ "no .nvchecker.toml found in recipe directory."
+  , "Create .nvchecker.toml (supported by both maur bump and aurweb), for example:"
+  , ""
+  , "  [<pkgbase>]"
+  , "  source = \"github\"           # or \"tangled\" / \"git\""
+  , "  github = \"owner/repo\"       # or tangled = \"owner/slug\", git = \"https://...\""
+  , "  use_max_release = true      # or use_max_tag = true / use_latest_release = true"
+  , "  include_regex = 'v[0-9]+\\.[0-9]+\\.[0-9]+'"
+  , "  prefix = \"v\""
+  , ""
+  , "Or pass an explicit target version: maur bump <version>"
+  ]
+
+isGitSourceSpec :: Text -> Bool
+isGitSourceSpec raw = case parseSourceSpec raw of
+  SrcGit {} -> True
+  _         -> False
+
+runBumpAction :: MaurConfig -> BumpOpts -> IO ()
+runBumpAction cfg opts = do
+  cwdDir <- getCurrentDirectory
+  (ecTop, topOut, _) <- readProcessWithExitCode "git" ["-C", cwdDir, "rev-parse", "--show-toplevel"] ""
+  let mRepoRoot = if ecTop == ExitSuccess then Just (T.unpack (T.strip (T.pack topOut))) else Nothing
+      pkgDir = case boDir opts of
+        Just d  -> fromMaybe cwdDir mRepoRoot </> T.unpack d
+        Nothing -> cwdDir
+      kbPath = pkgDir </> "KBUILD.kl"
+      pbPath = pkgDir </> "PKGBUILD"
+      siPath = pkgDir </> ".SRCINFO"
+
+  hasKb <- doesFileExist kbPath
+  hasPb <- doesFileExist pbPath
+  hasSi <- doesFileExist siPath
+  when (not hasKb && not hasPb) $
+    die ("bump: neither KBUILD.kl nor PKGBUILD found in " <> T.pack pkgDir)
+
+  -- 1. Load current recipe metadata
+  (pkgBase, oldVer, oldRel, curSources, curSums) <-
+    if hasKb
+      then do
+        cm <- loadModuleFile kbPath >>= either (die . formatDiag) pure
+        let m    = cmMeta cm
+            nm   = fromMaybe (T.pack (takeFileName pkgDir)) (metaText "name" m)
+            ver  = fromMaybe "0" (metaText "version" m)
+            rel  = fromMaybe "1" (metaText "release" m)
+            srcs = fromMaybe [] (metaTextList "sources" m)
+            sums = fromMaybe [] (metaTextList "sha256sums" m)
+        pure (nm, ver, rel, srcs, sums)
+      else do
+        siRaw <- if hasSi
+          then TE.decodeUtf8Lenient <$> BS.readFile siPath
+          else do
+            let cp = (proc (T.unpack (cfgMakepkgBin cfg)) ["--printsrcinfo"]) { cwd = Just pkgDir }
+            (ec, out, err) <- readCreateProcessWithExitCode cp ""
+            when (ec /= ExitSuccess) (die ("makepkg --printsrcinfo failed: " <> T.strip (T.pack err)))
+            pure (T.pack out)
+        si <- either die pure (parseSrcInfo siRaw)
+        let srcs = SI.effectiveSources (cfgArch cfg) si
+            sums = fromMaybe [] (Map.lookup ChkSha256 (siChecksums si))
+        pure (siPkgBase si, siPkgVer si, siPkgRel si, srcs, sums)
+
+  -- 2. Locate and parse optional .nvchecker.toml
+  nvPathPkg  <- doesFileExist (pkgDir </> ".nvchecker.toml")
+  nvPathRoot <- case mRepoRoot of
+    Just rr | rr /= pkgDir -> doesFileExist (rr </> ".nvchecker.toml")
+    _                      -> pure False
+  mNvEntry <-
+    if nvPathPkg
+      then do
+        raw <- TE.decodeUtf8Lenient <$> BS.readFile (pkgDir </> ".nvchecker.toml")
+        entries <- either die pure (parseNvCheckerToml raw)
+        Just <$> either die pure (selectNvEntry pkgBase entries)
+      else if nvPathRoot
+        then do
+          let rr = fromMaybe pkgDir mRepoRoot
+          raw <- TE.decodeUtf8Lenient <$> BS.readFile (rr </> ".nvchecker.toml")
+          entries <- either die pure (parseNvCheckerToml raw)
+          Just <$> either die pure (selectNvEntry pkgBase entries)
+        else pure Nothing
+
+  -- 3. Resolve upstream release (or construct explicit manual bump when no .nvchecker.toml)
+  rel0 <- case (mNvEntry, boVersion opts) of
+    (Nothing, Nothing) ->
+      die nvcheckerHint
+    (Nothing, Just vRaw) -> do
+      when (boCheck opts) (die nvcheckerHint)
+      let v = T.strip vRaw
+      pure UpstreamRelease
+        { urVersion      = v
+        , urTagName      = v
+        , urCommitOid    = Nothing
+        , urAssetDigests = Map.empty
+        , urAssetBlobs   = Map.empty
+        , urSourceLabel  = "explicit"
+        }
+    (Just nv, mExpRaw) -> do
+      let mExp = fmap (\v0 ->
+            let v = T.strip v0
+            in case nvePrefix nv of
+                 Just p | p `T.isPrefixOf` v -> T.drop (T.length p) v
+                 _                           -> v) mExpRaw
+      resolveUpstreamRelease cfg nv mExp (boForce opts) >>= either die pure
+
+  let newVer = urVersion rel0
+      newTag = urTagName rel0
+      oldTag = maybe oldVer (<> oldVer) (mNvEntry >>= nvePrefix)
+      verCmp = compareArchVersion newVer oldVer
+
+  -- 4. Check-only / up-to-date / downgrade guard
+  case verCmp of
+    EQ | not (boForce opts) -> do
+      TIO.putStrLn (pkgBase <> ": " <> oldVer <> "-" <> oldRel <> " (already up to date; tag " <> newTag <> ", " <> urSourceLabel rel0 <> ")")
+      exitWith ExitSuccess
+    LT | not (boForce opts) ->
+      if boCheck opts
+        then do
+          TIO.putStrLn (pkgBase <> ": local " <> oldVer <> " is newer than upstream " <> newVer <> " (tag " <> newTag <> ", " <> urSourceLabel rel0 <> ")")
+          exitWith ExitSuccess
+        else
+          die ("refusing to downgrade " <> pkgBase <> " from " <> oldVer <> " to " <> newVer <> " (pass --force to override).")
+    _ -> pure ()
+
+  when (boCheck opts) $ do
+    let extras =
+          [ "tag " <> newTag ]
+          ++ maybe [] (\o -> ["commit " <> T.take 12 o]) (urCommitOid rel0)
+          ++ [ T.pack (show (Map.size (urAssetDigests rel0))) <> " upstream digest(s)" | not (Map.null (urAssetDigests rel0)) ]
+    TIO.putStrLn (pkgBase <> ": " <> oldVer <> " -> " <> newVer <> " (" <> T.intercalate ", " extras <> "; " <> urSourceLabel rel0 <> ")")
+    exitWith ExitSuccess
+
+  -- 5. Lazily resolve GitHub tag -> peeled commit OID if any source pins #commit= / _commit=
+  pbRaw0 <- if hasPb then TE.decodeUtf8Lenient <$> BS.readFile pbPath else pure ""
+  kbRaw0 <- if hasKb then TE.decodeUtf8Lenient <$> BS.readFile kbPath else pure ""
+  let needsCommitOid =
+        any ("#commit=" `T.isInfixOf`) curSources
+          || "#commit=" `T.isInfixOf` pbRaw0
+          || "_commit=" `T.isInfixOf` pbRaw0
+  rel <- case (needsCommitOid, urCommitOid rel0, mNvEntry) of
+    (True, Nothing, Just nv)
+      | NvGithub ownerRepo _ _ <- nveSource nv -> do
+          oid <- resolveGithubTagCommitOid ownerRepo newTag >>= either die pure
+          pure rel0 { urCommitOid = Just oid }
+    _ -> pure rel0
+
+  -- 6. --dry-run preview (zero downloads, zero disk writes)
+  when (boDryRun opts) $ do
+    let rewrittenPreview =
+          map (rewriteSourceEntry oldVer newVer oldTag newTag (urCommitOid rel) (urAssetBlobs rel)) curSources
+        files =
+          ["KBUILD.kl" | hasKb] ++ ["PKGBUILD" | hasPb] ++ [".SRCINFO" | hasPb]
+    TIO.putStrLn ("==> [dry-run] Would bump " <> pkgBase <> ": " <> oldVer <> "-" <> oldRel <> " -> " <> newVer <> "-1 (tag " <> newTag <> ", " <> urSourceLabel rel <> ")")
+    maybe (pure ()) (\o -> TIO.putStrLn ("  commit : " <> o)) (urCommitOid rel)
+    when (not (Map.null (urAssetDigests rel))) $
+      TIO.putStrLn ("  digests: " <> T.pack (show (Map.size (urAssetDigests rel))) <> " upstream release asset digest(s) available")
+    TIO.putStrLn ("  files  : " <> T.intercalate ", " files)
+    when (not (null rewrittenPreview)) $ do
+      TIO.putStrLn "  sources:"
+      forM_ rewrittenPreview (\s -> TIO.putStrLn ("    " <> s))
+    exitWith ExitSuccess
+
+  -- 7. Stage, download, verify, rewrite, and validate atomically in a temp directory
+  TIO.putStrLn ("==> Bumping " <> pkgBase <> ": " <> oldVer <> "-" <> oldRel <> " -> " <> newVer <> "-1 (tag " <> newTag <> ", " <> urSourceLabel rel <> ")")
+  let bumpCacheDir = cfgCacheDir cfg </> "bump" </> T.unpack pkgBase
+      pbKind = if hasPb then detectPkgbuildChecksumKind (cfgArch cfg) pbRaw0 else ChkKindSha256 Nothing
+
+  (ecTmp, tmpOut, tmpErr) <- readProcessWithExitCode "mktemp" ["-d", "/tmp/maur-bump-XXXXXX"] ""
+  when (ecTmp /= ExitSuccess) (die ("mktemp -d failed: " <> T.strip (T.pack tmpErr)))
+  let stagingDir = T.unpack (T.strip (T.pack tmpOut))
+
+  bracket (pure stagingDir) (\d -> do ex <- doesDirectoryExist d; when ex (removeDirectoryRecursive d)) $ \stDir -> do
+    when hasKb (copyFile kbPath (stDir </> "KBUILD.kl"))
+    when hasPb (copyFile pbPath (stDir </> "PKGBUILD"))
+    when hasSi (copyFile siPath (stDir </> ".SRCINFO"))
+
+    -- Copy local non-URL source files into stagingDir so makepkg --verifysource sees them
+    forM_ curSources $ \s -> case parseSourceSpec s of
+      SrcLocal fn -> do
+        let srcF = pkgDir </> T.unpack fn
+        ex <- doesFileExist srcF
+        when ex (copyFile srcF (stDir </> T.unpack fn))
+      _ -> pure ()
+
+    -- Determine authoritative rewritten target sources
+    (pbVerUpdated, targetSources) <-
+      if hasPb
+        then do
+          let pbUpdated = rewritePkgbuildVersion newVer (urCommitOid rel) pbRaw0
+          TIO.writeFile (stDir </> "PKGBUILD") pbUpdated
+          let cpSi = (proc (T.unpack (cfgMakepkgBin cfg)) ["--printsrcinfo"]) { cwd = Just stDir }
+          (ecSi, siOut, siErr) <- readCreateProcessWithExitCode cpSi ""
+          when (ecSi /= ExitSuccess) (die ("makepkg --printsrcinfo failed on updated PKGBUILD: " <> T.strip (T.pack siErr)))
+          siTmp <- either die pure (parseSrcInfo (T.pack siOut))
+          let srcs = map (rewriteSourceEntry oldVer newVer oldTag newTag (urCommitOid rel) (urAssetBlobs rel))
+                         (SI.effectiveSources (cfgArch cfg) siTmp)
+          pure (pbUpdated, srcs)
+        else
+          let srcs = map (rewriteSourceEntry oldVer newVer oldTag newTag (urCommitOid rel) (urAssetBlobs rel)) curSources
+          in pure ("", srcs)
+
+    -- Download HTTP sources into isolated bump cache and cross-check upstream digests
+    (sha256Sums, pbSums, logLines) <-
+      downloadAndVerifySources pkgDir bumpCacheDir pbKind (Just rel) targetSources curSums
+        >>= either die pure
+    forM_ logLines TIO.putStrLn
+
+    -- Finalize PKGBUILD + .SRCINFO in stagingDir and run bash -n / makepkg --verifysource
+    when hasPb $ do
+      let pbFinal = rewritePkgbuildChecksums pbKind pbSums pbVerUpdated
+      TIO.writeFile (stDir </> "PKGBUILD") pbFinal
+      (ecBn, _, errBn) <- readProcessWithExitCode "bash" ["-n", stDir </> "PKGBUILD"] ""
+      when (ecBn /= ExitSuccess) (die ("bash -n PKGBUILD failed: " <> T.strip (T.pack errBn)))
+      let cpSi2 = (proc (T.unpack (cfgMakepkgBin cfg)) ["--printsrcinfo"]) { cwd = Just stDir }
+      (ecSi2, siOut2, siErr2) <- readCreateProcessWithExitCode cpSi2 ""
+      when (ecSi2 /= ExitSuccess) (die ("makepkg --printsrcinfo failed: " <> T.strip (T.pack siErr2)))
+      TIO.writeFile (stDir </> ".SRCINFO") (T.pack siOut2)
+      -- Run makepkg --verifysource when all sources are non-git (avoids cloning huge git upstreams)
+      when (not (any isGitSourceSpec targetSources)) $ do
+        baseEnv <- filter (\(k, _) -> k /= "SRCDEST") <$> getEnvironment
+        let cpVs = (proc (T.unpack (cfgMakepkgBin cfg)) ["--verifysource"])
+              { cwd = Just stDir
+              , env = Just (("SRCDEST", bumpCacheDir) : baseEnv)
+              }
+        (ecVs, _, errVs) <- readCreateProcessWithExitCode cpVs ""
+        when (ecVs /= ExitSuccess) (die ("makepkg --verifysource failed: " <> T.strip (T.pack errVs)))
+
+    -- Finalize KBUILD.kl in stagingDir and validate statically (kline check --bounded)
+    when hasKb $ do
+      kbFinal <- either die pure
+        (rewriteKbuildMeta oldVer newVer oldTag newTag (urCommitOid rel) (urAssetBlobs rel) sha256Sums kbRaw0)
+      TIO.writeFile (stDir </> "KBUILD.kl") kbFinal
+      cmNew <- loadModuleFile (stDir </> "KBUILD.kl") >>= either (die . ("updated KBUILD.kl check failed: " <>) . formatDiag) pure
+      let checkEntries = case cmDefault cmNew of
+            Just c  -> [("default", c)]
+            Nothing -> [(nm, c) | nm <- cmEntryOrder cmNew, Just c <- [Map.lookup nm (cmEntries cmNew)]]
+      forM_ checkEntries $ \(nm, entry) ->
+        case verifyReport (lowerScript entry) of
+          Left errs ->
+            die ("updated KBUILD.kl verification failed in entry '" <> nm <> "': " <> T.intercalate "; " errs)
+          Right s | vsHasUnboundedRepeat s ->
+            die ("updated KBUILD.kl entry '" <> nm <> "' contains an unbounded 'repeat'")
+          Right _ -> pure ()
+
+    -- Dual-recipe parity gate before touching tracked files
+    when (hasKb && hasPb) $ do
+      pWarns <- checkLocalDualRecipeParity (cfgArch cfg) stDir
+      when (not (null pWarns)) $ do
+        forM_ pWarns (\w -> TIO.hPutStrLn stderr ("maur: " <> w))
+        die "bump aborted: dual-recipe parity mismatch detected (working tree untouched)."
+
+    -- Commit verified files from stagingDir to pkgDir atomically
+    when hasKb $ do
+      copyFile (stDir </> "KBUILD.kl") kbPath
+      TIO.putStrLn ("  -> Updated " <> T.pack kbPath)
+    when hasPb $ do
+      copyFile (stDir </> "PKGBUILD") pbPath
+      copyFile (stDir </> ".SRCINFO") siPath
+      TIO.putStrLn ("  -> Updated " <> T.pack pbPath)
+      TIO.putStrLn ("  -> Updated " <> T.pack siPath)
+
+  let changedFiles = ["KBUILD.kl" | hasKb] ++ ["PKGBUILD" | hasPb] ++ [".SRCINFO" | hasPb]
+  TIO.putStrLn ("==> Updated " <> pkgBase <> " " <> oldVer <> "-" <> oldRel <> " -> " <> newVer <> "-1.")
+  TIO.putStrLn ("Next: git diff -- " <> T.unwords changedFiles <> " && maur build . && git commit -m \"v" <> newVer <> "-1\" -- " <> T.unwords changedFiles <> " && maur push")

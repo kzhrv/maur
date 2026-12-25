@@ -181,6 +181,51 @@ writes
 .B .SRCINFO
 and refuses to push until committed.
 .TP
+.BI bump " [<version>] [\-\-check] [\-\-dry-run] [\-\-force] [\-\-dir <d>]"
+Discover the newest matching upstream release or tag via
+.B .nvchecker.toml
+(supporting
+.BR source\ =\ \(dqgithub\(dq ,
+.BR source\ =\ \(dqtangled\(dq ,
+and
+.BR source\ =\ \(dqgit\(dq
+with
+.BR use_max_release ,
+.BR use_latest_release ,
+.BR use_max_tag ,
+.BR use_annotated_only ,
+.BR include_regex ,
+.BR exclude_regex ,
+and
+.BR prefix )
+or target an explicit
+.IR version ,
+then atomically update
+.BR KBUILD.kl ,
+.BR PKGBUILD ,
+and
+.B .SRCINFO
+inside a temporary staging directory before touching tracked files.
+Downloads HTTP(S) sources into
+.IR $XDG_CACHE_HOME/maur/bump/<pkgbase>/ ,
+cross-checks GitHub
+.I assets[].digest
+and Tangled CIDv1
+.I org.tangled.repo.artifact
+SHA-256 digests (failing closed on mismatch), resolves peeled commit OIDs for pinned
+.B git+...#commit=
+sources, validates
+.BR "kline check \-\-bounded" ,
+.BR "bash \-n" ,
+.BR "makepkg \-\-verifysource" ,
+and dual-recipe parity.
+.B \-\-check
+reports upstream vs local versions without modifying files;
+.B \-\-dry-run
+previews planned rewrites;
+.B \-\-force
+allows re-bumping the same version, downgrades, or prereleases.
+.TP
 .BI review " [flags] <pkg>" ", review \-\-list" ", review \-\-history [\-p] [\-\-plan] [\-\-builds] <pkg>"
 .TQ
 .BI review " \-\-window <N> <pkg>" ", review \-\-from-anchor <pkg>" ", review \-\-anchor <pkg>" ", review \-\-reset <pkg|\-\-all>"
