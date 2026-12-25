@@ -451,7 +451,9 @@ before checking AUR updates to avoid partial upgrades.
 .B fetch
 Clones or updates AUR repositories under advisory per-package
 .BR flock (2)
-locking (FD 9),
+locking (FD 9) with
+.B fd.close 10..
+FD scrubbing,
 .B PR_SET_CHILD_SUBREAPER
 +
 .BR PR_SET_PDEATHSIG (SIGTERM),
@@ -792,9 +794,11 @@ blocks (executable statements are rejected). Supported keys:
 .BR clean_build ,
 .BR offline_build ,
 .BR pivot_root ,
+.BR pid_ns ,
 .BR allow_net_build ,
 .BR enable_landlock ,
 .BR enable_seccomp ,
+.BR seccomp_deny ,
 .BR nofile_limit ,
 .BR fetch_timeout_s ,
 .BR sandbox_rx ,

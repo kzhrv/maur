@@ -26,7 +26,11 @@ meta {
   # upstream PKGBUILDs download modules inside build() (glob patterns allowed).
   offline_build   = true
   pivot_root      = true          # minimal tmpfs rootfs + dependency-derived /opt/<subdir> binds
+  pid_ns          = true          # isolate PID namespace + mount private /proc (auto-reaps orphans)
   allow_net_build = ["yay"]
+
+  # Optional extra Linux syscalls denied on top of kline's hardened seccomp profile:
+  # seccomp_deny  = ["clone3", "pkey_alloc"]
 
   # Host-granted extra read+exec / read-only Landlock paths (supports ~/...).
   sandbox_rx      = ["~/.ghcup"]

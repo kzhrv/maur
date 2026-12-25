@@ -871,8 +871,8 @@ runSearchAction cfg0 scope mCol includeRepo qs = do
     _ <- runStage (pacmanPassProg cfg False ("-Ss" : map T.unpack qs))
     pure ()
   let q = T.unwords qs
-  installedMap <- either (const Map.empty) id <$> queryInstalled cfg
   when ("aur" `elem` srcs) $ do
+    installedMap <- either (const Map.empty) id <$> queryInstalled cfg
     pkgs <- sortSearchResults q <$> (aurSearch cfg q >>= either die pure)
     forM_ pkgs $ \p -> do
       let instTag = case Map.lookup (aurName p) installedMap of

@@ -17,21 +17,51 @@ maur review --history --builds yay   # inspect Checkpoint 2 build receipts & .MT
 ## Core Ideas
 
 - **Delegates to `pacman`, packs natively:** delegates all system DB queries and transactions to `pacman` and `vercmp` (without linking `libalpm`), with familiar pacman-style flags (`maur`, `-Syu`, `-Sua`, `-S`, `-Ss`, `-Si`, `-Q*`, `-R*`). Produces root-owned `.pkg.tar.zst` archives via unprivileged `map_root=true` + `bsdtar` (without `fakeroot`).
-- **Rootless `pivot_root` + Landlock + seccomp sandboxing by default:** splits builds across bounded `fetch`, native `download`/`verify`/`extract`, `prepare`, strictly offline `build`/`check` (where host `/home`, `/root`, `/run`, `/dev/dri`, and unrelated `/opt/*` are `ENOENT`), and offline `package`/`tidy`/`pack` stages.
-- **Canonical executable `plan.kl` (`maur.plan/v1`):** compiles both legacy `PKGBUILD` repos and native declarative `KBUILD.kl` recipes into parseable multi-entry `kline` assembly—verifiable with `kline check -`, inspectable in `maur shell`, and steppable via `maur build --step` (`[d]ebug`, `[o]ps`, `seccomp_unotify` denial reports, and per-package grants persisted in `caps/<pkg>.kl`).
-- **Hardened batch review & approve-only 2-checkpoint `ledger.git`:** isolates `git`, hides raw `.SRCINFO` churn while surfacing dependency/PGP and `plan_delta` changes, enforces SHA-256 TOCTOU checks, supports external diff reviewers (e.g. `aur-diff-check` / Jev), records Checkpoint 1 (`pkg/<pkg>`) + Checkpoint 2 (`builds/<pkg>` with `.PKGINFO`, `.MTREE`, and risk flags), and computes cumulative boiling-frog diffs (`--window <N>`, `--from-anchor`) even after `maur clean --all`.
+- **Rootless `pivot_root` + PID-1 `/proc` + Landlock + seccomp sandboxing by default:** splits builds across bounded `fetch`, native `download`/`verify`/`extract`, `prepare`, strictly offline `build`/`check` (where host `/home`, `/root`, `/run`, `/dev/dri`, and unrelated `/opt/*` are `ENOENT`, PID-1 private `/proc` atomically reaps orphan build children, and optional `seccomp_deny` stacks extra syscall denies), and offline `package`/`tidy`/`pack` stages.
+- **Canonical executable `plan.kl` (`maur.plan/v1`):** compiles both legacy `PKGBUILD` repos and native declarative `KBUILD.kl` recipes into parseable multi-entry `kline` assembly—verifiable with `kline check --bounded -` and `kline verify`, inspectable in `maur shell`, and steppable via `maur build --step` (`[d]ebug`, `[o]ps`, `seccomp_unotify` denial reports, and per-package grants persisted in `caps/<pkg>.kl`).
+- **Decentralized Tangled AUR support (`tangled/`, `maur-tangled`):** discover (`maur search --tangled`), inspect anonymously with two-sided PLC/PDS provenance (`maur inspect kzhrv.tngl.sh/kline`), install (`maur -S kzhrv.tngl.sh/kline`), star (`maur vote`), comment (`maur feedback`), and publish (`maur init`, `maur push`) package repositories hosted on Tangled knots alongside classic AUR.
+- **Hardened batch review & approve-only 2-checkpoint `ledger.git`:** isolates `git`, hides raw `.SRCINFO` churn while surfacing dependency/PGP and `Kline.Backend.Verify`-backed `plan_delta` changes, enforces SHA-256 TOCTOU checks, supports external diff reviewers (e.g. `aur-diff-check` / Jev), records Checkpoint 1 (`pkg/<pkg>`) + Checkpoint 2 (`builds/<pkg>` with `.PKGINFO`, `.MTREE`, and risk flags), and computes cumulative boiling-frog diffs (`--window <N>`, `--from-anchor`) even after `maur clean --all`.
 
-## Usage
+## Install & Quick Start
+
+Prerequisites on Arch Linux: `git`, `ghc`, `cabal-install`, `gcc`, `libarchive`, `zstd`, `pacman` (plus `rust` / `cargo` and `cmake` for the optional `maur-tangled` companion).
 
 ```sh
-# Build & test (pins kline via cabal.project)
+git clone https://tangled.org/kzhrv.tngl.sh/maur
+cd maur
+
+# Build maur (cabal.project fetches pinned kline v0.2.0 from Tangled)
+# and install maur + completions + manpage into ~/.local
+make install-local
+
+# Build & install the Tangled companion binary into ~/.local/bin/maur-tangled
+make install-tangled PREFIX="$HOME/.local"
+```
+*(Ensure `~/.local/bin` is on `PATH`, or install system-wide with `sudo make install PREFIX=/usr SKIP_BUILD=1` and `sudo make install-tangled PREFIX=/usr`.)*
+
+### Installing Packages from Tangled
+
+```sh
+# Works anonymously (no account needed):
+maur inspect kzhrv.tngl.sh/kline
+maur plan    kzhrv.tngl.sh/kline | kline check --bounded -
+maur -S      kzhrv.tngl.sh/kline        # add --sandbox-rx=~/.ghcup if using ghcup
+
+# Authenticate with your AT Protocol handle for Tangled code search, voting, feedback & pushing:
+maur auth login <your-handle>
+maur search --tangled kline
+```
+
+### Development & Self-Hosting
+
+```sh
 cabal build all
 cabal test
 
-# Self-host maur from its native KBUILD.kl
+# Self-host maur from its native KBUILD.kl (add --sandbox-rx=~/.ghcup if using ghcup)
 maur inspect .
-maur plan  --sandbox-rx=~/.ghcup . | kline check -
-maur build --sandbox-rx=~/.ghcup .
+maur plan  . | kline check --bounded -
+maur build .
 ```
 
 ## Documentation
