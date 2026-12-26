@@ -310,10 +310,14 @@ extractFeedbackUriRepoDid raw = do
 checkDualRecipeParityMeta :: Text -> CheckedModule -> SrcInfo -> Maybe XdataResult -> [Text]
 checkDualRecipeParityMeta arch cm si mXd =
   let m = cmMeta cm
-      kbVer = case (metaText "version" m, metaText "release" m) of
-        (Just v, Just r) -> v <> "-" <> r
-        (Just v, Nothing) -> v
-        _ -> ""
+      kbVer =
+        let base = case (metaText "version" m, metaText "release" m) of
+              (Just v, Just r) -> v <> "-" <> r
+              (Just v, Nothing) -> v
+              _ -> ""
+        in case metaText "epoch" m of
+             Just ep | not (T.null ep) && not (T.null base) -> ep <> ":" <> base
+             _                                              -> base
       siVer    = fullVersion si
       kbArch   = fromMaybe ["x86_64"] (metaTextList "arch" m)
       kbDeps   = map parseDepSpec (fromMaybe [] (metaTextList "depends" m))
@@ -410,9 +414,13 @@ scaffoldKbuildTemplate name desc mFeedbackUri =
     ++
     [ "}"
     , ""
-    , "entry build {"
-    , "  run mkdir -p pkg/usr/share/" <> name
-    , "  exec sh -c 'printf \"%s\\n\" \"" <> name <> "\" > pkg/usr/share/" <> name <> "/README'"
+    , "entry package {"
+    , "  let {"
+    , "    NAME   = meta.get name"
+    , "    PKGDIR = env.get MAUR_PKGDIR"
+    , "  }"
+    , "  fs.mkdir \"$PKGDIR/usr/share/$NAME\""
+    , "  fs.write \"$PKGDIR/usr/share/$NAME/README\" \"$NAME\\n\" mode=0644 atomic=true"
     , "}"
     ]
 

@@ -82,6 +82,8 @@ import Maur.Pipeline
   , stageCheckIn
   , stageFetch
   , stageInstallIn
+  , stagePackIn
+  , stagePackageIn
   , stagePrepareIn
   , stageReview
   )
@@ -551,16 +553,30 @@ compileBuildPlan cfg pkgBase workDir mRecipe includeFetch includeInstall = do
               (stagePrepareIn cfg pkgBase workDir mRecipe)]
 
   buildAndPkgSteps <- case mRecipe of
-    Just (NativeKbuild _ cm) ->
-      let bStep = mkStep "build" "Run KBUILD.kl entry build"
-                    (stageBuildIn cfg pkgBase workDir mRecipe)
+    Just r@(NativeKbuild _ cm) ->
+      let hasBuild = either (const False) (const True) (selectEntry (Just "build") cm)
+          hasPkg   = either (const False) (const True) (selectEntry (Just "package") cm)
+          bSteps   =
+            [ mkStep "build" "Run KBUILD.kl entry build"
+                (stageBuildIn cfg pkgBase workDir mRecipe)
+            | hasBuild || not hasPkg
+            ]
           cSteps =
             [ mkStep "check" "Run KBUILD.kl entry check"
                 (stageCheckIn cfg pkgBase workDir mRecipe)
             | cfgRunCheck cfg
             , Right _ <- [selectEntry (Just "check") cm]
             ]
-      in pure (bStep : cSteps)
+          pSteps =
+            if hasPkg
+              then
+                [ mkStep "package" "Run KBUILD.kl entry package into .kbuild/pkg/ (offline, map_root=true)"
+                    (stagePackageIn cfg pkgBase workDir r)
+                , mkStep "pack" "Synthesize .PKGINFO/.MTREE and pack root-owned .pkg.tar.zst (offline, map_root=true)"
+                    (stagePackIn cfg pkgBase workDir r)
+                ]
+              else []
+      in pure (bSteps ++ cSteps ++ pSteps)
     Just (LegacyPkgbuild _ _) -> do
       hasBuild  <- hasPkgbuildFunc workDir "build"
       hasPkgver <- hasPkgbuildFunc workDir "pkgver"

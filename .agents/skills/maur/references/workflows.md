@@ -23,9 +23,8 @@ Before editing or pushing, classify the target repo:
 ## 2. Runbook: New Self-Hosted Source Package (Tangled + GitHub)
 
 1. Author `KBUILD.kl`:
-   - Split online fetch (`entry prepare` or `meta.sources`) from strictly offline `entry build` and `entry check`.
-   - Read `PACKAGER = env.get PACKAGER default="Unknown Packager"`; never hardcode personal names, emails, or `/home/<user>` paths.
-   - Unset `LC_ALL` and set `LANG=C`, `LC_CTYPE=C.UTF-8`, `LC_COLLATE=C` before `.MTREE` + `.pkg.tar.zst` packing (`bsdtar --uid 0 --gid 0 --uname root --gname root --no-fflags | zstd`, or `maur pack`).
+   - Prefer `entry package` staging into `PKGDIR = env.get MAUR_PKGDIR` (reading sources from `SRCDIR = env.get MAUR_SRCDIR default=".kbuild/src"`): `maur` runs `entry package` inside `packageSandbox` (`map_root=true`, `net:none`) and synthesizes `entry pack` inside `tidyPackSandbox` (`.PKGINFO` from `meta`, `LC_CTYPE=C.UTF-8`, `.MTREE`, root-owned `.pkg.tar.zst`, `.maur-packagelist`).
+   - Split online fetch (`entry prepare` or `meta.sources`) from strictly offline `entry build`, `entry check`, and `entry package`.
    - Gate loopback/PTY/nested-`unshare`/`seccomp_unotify` tests under `MAUR_STAGE=check` while keeping unit/pure tests running offline.
    - Add `/.kbuild/`, `/.home/`, `/.maur.lock`, and `/*.pkg.tar.zst` to `.gitignore`.
 2. Validate cleanly (zero pollution of user XDG dirs):
@@ -96,8 +95,8 @@ Before editing or pushing, classify the target repo:
    git remote add origin "https://knot1.tangled.sh/<repo_did>"
    maur auth setup-git
    ```
-2. Add root `KBUILD.kl` matching `PKGBUILD` metadata, add `.nvchecker.toml`, retire ad-hoc bash/`justfile` update scripts, and update `.gitignore` (`/.kbuild/`, `/.home/`, `/.maur.lock`, `/*.pkg.tar.*`).
-3. Run `maur feedback setup` (updates both `KBUILD.kl` `meta.feedback_uri` and `PKGBUILD` `xdata`), then regenerate `.SRCINFO` (`makepkg --printsrcinfo > .SRCINFO`).
+2. Add root `KBUILD.kl` using `entry package` (with `options`, `depends`, `makedepends`, `optdepends`, `provides`, `conflicts`, `noextract`, `sources`, `sha256sums`, and optional `maintainer`), add `.nvchecker.toml`, retire ad-hoc bash/`justfile` update scripts, and update `.gitignore` (`/.kbuild/`, `/.home/`, `/.maur.lock`, `/*.pkg.tar.*`).
+3. Run `maur feedback setup` (records `feedback_uri` in `KBUILD.kl`), then run `maur export` to compile `KBUILD.kl` directly into an idiomatic `PKGBUILD` + `.SRCINFO` (verified with `maur export --check`, and kept fresh automatically on every future `maur bump` and `maur push`).
 4. Verify zero warnings across ALL checks before committing:
    - `kline check --bounded KBUILD.kl`
    - `maur inspect .` (zero `Warning:` lines)

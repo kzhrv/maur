@@ -63,7 +63,8 @@ import Maur.Bump
   , selectNvEntry
   , verifyAssetDigest
   )
-import Maur.Cli (BumpOpts (..), CliAction (..), CommonFlags (..), InitOpts (..), PushOpts (..), SourceScope (..), SourcesOp (..), UpgradeOpts (..), defaultBumpOpts, defaultCommonFlags, defaultInitOpts, defaultPushOpts, defaultUpgradeOpts, parseCliArgs)
+import Maur.Cli (BumpOpts (..), CliAction (..), CommonFlags (..), ExportOpts (..), InitOpts (..), PushOpts (..), SourceScope (..), SourcesOp (..), UpgradeOpts (..), defaultBumpOpts, defaultCommonFlags, defaultExportOpts, defaultInitOpts, defaultPushOpts, defaultUpgradeOpts, parseCliArgs)
+import Maur.Export (exportKbuildFile, isGeneratedPkgbuild)
 import Maur.Completions (ShellKind (..), parseShellKind, renderCompletions)
 import Maur.Config
   ( ColorMode (..)
@@ -3963,6 +3964,280 @@ testBumpAndNvChecker = do
   pure [rCli, rToml, rRegexVer, rDec, rRewrite, rLive]
 
 -- ---------------------------------------------------------------------------
+-- KBUILD.kl entry package -> synthesized pack & KBUILD.kl -> PKGBUILD export
+
+testKbuildPackageAndExport :: Bool -> IO [TestResult]
+testKbuildPackageAndExport inSandbox = do
+  -- 1. CLI parsing for `maur export`
+  rCli <- assertEq "CLI parses maur export flags and rejects unexpected args"
+    ( Right (ActExport defaultExportOpts)
+    , Right (ActExport defaultExportOpts { eoCheck = True, eoDir = Just "sub" })
+    , Right (ActExport defaultExportOpts { eoStdout = True })
+    , True
+    )
+    ( parseCliArgs ["export"]
+    , parseCliArgs ["export", "--check", "--dir=sub"]
+    , parseCliArgs ["export", "--stdout"]
+    , either (const True) (const False) (parseCliArgs ["export", "--bogus"])
+    )
+
+  -- 2. Pure Maur.Export compiler: idiomatic PKGBUILD, .SRCINFO, and fail-closed checks
+  let sampleKbuild = T.unlines
+        [ "meta {"
+        , "  name           = \"demo-app-bin\""
+        , "  version        = \"1.2.3\""
+        , "  release        = 1"
+        , "  maintainer     = \"Test Maintainer\""
+        , "  description    = \"Demo binary package\""
+        , "  url            = \"https://example.org/demo\""
+        , "  arch           = [\"x86_64\"]"
+        , "  license        = [\"MIT\"]"
+        , "  depends        = [\"glibc\", \"bash\"]"
+        , "  makedepends    = [\"squashfs-tools\"]"
+        , "  optdepends     = [\"xdg-utils: open URLs\"]"
+        , "  provides       = [\"demo-app=1.2.3\"]"
+        , "  conflicts      = [\"demo-app\"]"
+        , "  options        = [\"!debug\", \"!strip\"]"
+        , "  noextract      = [\"demo-1.2.3.AppImage\"]"
+        , "  sources        = [\"demo-1.2.3.AppImage::https://example.org/v1.2.3/demo-1.2.3.AppImage\"]"
+        , "  sha256sums     = [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"]"
+        , "  feedback_title = \"package-feedback\""
+        , "  feedback_uri   = \"at://did:plc:demo123/org.tangled.track.ticket/1\""
+        , "}"
+        , ""
+        , "entry package {"
+        , "  let {"
+        , "    NAME   = meta.get name"
+        , "    SRCDIR = env.get MAUR_SRCDIR default=\".kbuild/src\""
+        , "    PKGDIR = env.get MAUR_PKGDIR"
+        , "    TAG    = capture { pipe { echo \"hello\" } { tr a-z A-Z } }"
+        , "  }"
+        , "  fs.mkdir \"$PKGDIR/usr/bin\""
+        , "  fs.write \"$PKGDIR/usr/bin/demo-app\" '''"
+        , "#!/bin/sh"
+        , "exec echo ok"
+        , "''' mode=0755 atomic=true"
+        , "  if fs.is_dir \"$SRCDIR\" {"
+        , "    echo \"$NAME $TAG\""
+        , "  }"
+        , "}"
+        ]
+      noPkgKbuild = "meta { name = \"x\"\n version = \"1.0\"\n release = 1\n}\nentry build { echo \"ok\" }\n"
+      sandboxKbuild = "meta { name = \"x\"\n version = \"1.0\"\n release = 1\n}\nentry package { ns.unshare user; echo \"ok\" }\n"
+  p <- getProcessID
+  let tmp = "/tmp/maur-export-test-" <> show p
+  createDirectoryIfMissing True tmp
+  writeFile (tmp </> "sample.kl") (T.unpack sampleKbuild)
+  writeFile (tmp </> "nopkg.kl") (T.unpack noPkgKbuild)
+  writeFile (tmp </> "sandbox.kl") (T.unpack sandboxKbuild)
+  eSample <- exportKbuildFile (tmp </> "sample.kl")
+  eNoPkg  <- exportKbuildFile (tmp </> "nopkg.kl")
+  eSb     <- exportKbuildFile (tmp </> "sandbox.kl")
+  rExportPure <- assertEq "Maur.Export compiles KBUILD.kl -> idiomatic PKGBUILD + .SRCINFO and fails closed on missing entry package or sandbox ops"
+    ( Right (True, True, True, True, True, True, True, True, True)
+    , True
+    , True
+    )
+    ( (\(pb, si) ->
+        ( isGeneratedPkgbuild pb
+        , "# Maintainer: Test Maintainer" `T.isInfixOf` pb
+        , "provides=(\"demo-app=${pkgver}\")" `T.isInfixOf` pb
+        , "options=(\n  '!debug'" `T.isInfixOf` pb
+        , "export LC_CTYPE=C.UTF-8" `T.isInfixOf` pb
+        , "set -o pipefail" `T.isInfixOf` pb
+        , "install -Dm755 /dev/stdin \"$PKGDIR/usr/bin/demo-app\" <<'KBUILD_EOF'" `T.isInfixOf` pb
+        , "tangled.feedback.uri=at://did:plc:demo123/org.tangled.track.ticket/1" `T.isInfixOf` pb
+        , "pkgbase = demo-app-bin" `T.isInfixOf` si && "\toptions = !debug" `T.isInfixOf` si
+        )) <$> eSample
+    , either ("entry package" `T.isInfixOf`) (const False) eNoPkg
+    , either ("sandbox primitive" `T.isInfixOf`) (const False) eSb
+    )
+
+  -- 3. Live KBUILD.kl entry package -> synthesized pack (Unicode path, .PKGINFO, .MTREE, SUID detection, root/root)
+  let pkgDir1 = tmp </> "kbuild-autopack"
+      cfg0    = (mkMaurConfig (tmp </> "cfg")) { cfgRunCheck = False }
+  createDirectoryIfMissing True pkgDir1
+  writeFile (pkgDir1 </> "KBUILD.kl") $ unlines
+    [ "meta {"
+    , "  name        = \"autopack-demo\""
+    , "  version     = \"2.0.0\""
+    , "  release     = 1"
+    , "  description = \"Synthesized KBUILD pack test\""
+    , "  url         = \"https://example.org/autopack\""
+    , "  arch        = [\"any\"]"
+    , "  license     = [\"MIT\"]"
+    , "  depends     = [\"sh\"]"
+    , "  provides    = [\"autopack=2.0.0\"]"
+    , "  optdepends  = [\"curl: extra\"]"
+    , "  options     = [\"!debug\", \"!strip\"]"
+    , "  feedback_uri = \"at://did:plc:auto123/org.tangled.track.ticket/1\""
+    , "}"
+    , ""
+    , "entry package {"
+    , "  let {"
+    , "    PKGDIR = env.get MAUR_PKGDIR"
+    , "  }"
+    , "  fs.mkdir \"$PKGDIR/usr/bin\""
+    , "  fs.mkdir \"$PKGDIR/usr/share/autopack-demo\""
+    , "  fs.write \"$PKGDIR/usr/bin/autopack-demo\" '''"
+    , "#!/bin/sh"
+    , "echo autopack-ok"
+    , "''' mode=0755 atomic=true"
+    , "  fs.write \"$PKGDIR/usr/share/autopack-demo/bridge→runtime.ndjson\" \"{\\\"ok\\\":true}\\n\" mode=0644 atomic=true"
+    , "  fs.write \"$PKGDIR/usr/share/autopack-demo/suid-helper\" \"bin\\n\" mode=0755 atomic=true"
+    , "  run chmod 4755 \"$PKGDIR/usr/share/autopack-demo/suid-helper\""
+    , "}"
+    ]
+  rec1  <- loadRecipeDir pkgDir1 >>= either (error . T.unpack) pure
+  plan1 <- compileBuildPlan cfg0 "autopack-demo" pkgDir1 (Just rec1) False False
+  let validPlan1 = either (const False) (const True) (validateCompiledPlan plan1)
+      stepNames1 = map bsName (cbpSteps plan1)
+
+  rAutoPack <- skipIfSandboxed inSandbox "live KBUILD.kl entry package -> synthesized pack emits root-owned .pkg.tar.zst with UTF-8, .PKGINFO, .MTREE & SUID audit" $ do
+    rcPkg  <- either (const 99) id <$> executePlanEntry plan1 "package"
+    rcPack <- either (const 99) id <$> executePlanEntry plan1 "pack"
+    hasList <- doesFileExist (pkgDir1 </> ".maur-packagelist")
+    let outArc = pkgDir1 </> "autopack-demo-2.0.0-1-any.pkg.tar.zst"
+    hasArc <- doesFileExist outArc
+    (ecQpi, outQpi, _) <- readProcessWithExitCode "pacman" ["-Qpi", outArc] ""
+    (ecTv, outTv, _)   <- readProcessWithExitCode "bsdtar" ["-tvf", outArc] ""
+    arcInfos <- inspectBuiltArchives [outArc]
+    let allRoot =
+          let ls = filter (not . null) (lines outTv)
+          in not (null ls) && all (\l -> case words l of (_:_:u:g:_) -> u == "root" && g == "root"; _ -> False) ls
+        hasSuidFlag = any (\info -> any ("suid/sgid" `T.isInfixOf`) (baiRiskFlags info)) arcInfos
+    assertEq "live KBUILD.kl entry package -> synthesized pack emits root-owned .pkg.tar.zst with UTF-8, .PKGINFO, .MTREE & SUID audit"
+      (True, ["package", "pack"], 0, 0, True, True, ExitSuccess, True, True, True, True)
+      ( validPlan1
+      , stepNames1
+      , rcPkg
+      , rcPack
+      , hasList
+      , hasArc
+      , ecQpi
+      , "autopack-demo" `isInfixOf` outQpi && "autopack=2.0.0" `isInfixOf` outQpi
+      , ecTv == ExitSuccess && allRoot && ".MTREE" `isInfixOf` outTv && "bridge→runtime.ndjson" `isInfixOf` outTv
+      , hasSuidFlag
+      , True
+      )
+
+  -- 4. End-to-end single-source-of-truth: maur export -> maur export --check -> maur bump -> stale push gate -> exported PKGBUILD builds
+  let upDir    = tmp </> "upstream"
+      pkgDir2  = tmp </> "ssot-pkg"
+      bareOrg  = tmp </> "origin.git"
+      xdgCfg   = tmp </> "xdg-cfg"
+      xdgCache = tmp </> "xdg-cache"
+      xdgState = tmp </> "xdg-state"
+  createDirectoryIfMissing True upDir
+  createDirectoryIfMissing True pkgDir2
+  createDirectoryIfMissing True bareOrg
+  gitRun bareOrg ["init", "-q", "--bare", "-b", "main"]
+  gitRun upDir ["init", "-q", "-b", "main"]
+  gitRun upDir ["config", "user.email", "t@t"]
+  gitRun upDir ["config", "user.name", "t"]
+  writeFile (upDir </> "hello.txt") "v0.1.0\n"
+  gitRun upDir ["add", "."]
+  gitRun upDir ["commit", "-q", "-m", "v0.1.0"]
+  (_, o1Raw, _) <- readProcessWithExitCode "git" ["-C", upDir, "rev-parse", "HEAD"] ""
+  let o1 = T.strip (T.pack o1Raw)
+  gitRun upDir ["tag", "-a", "v0.1.0", "-m", "v0.1.0"]
+  writeFile (upDir </> "hello.txt") "v0.2.0\n"
+  gitRun upDir ["add", "."]
+  gitRun upDir ["commit", "-q", "-m", "v0.2.0"]
+  (_, o2Raw, _) <- readProcessWithExitCode "git" ["-C", upDir, "rev-parse", "HEAD"] ""
+  let o2 = T.strip (T.pack o2Raw)
+  gitRun upDir ["tag", "-a", "v0.2.0", "-m", "v0.2.0"]
+
+  gitRun pkgDir2 ["init", "-q", "-b", "main"]
+  gitRun pkgDir2 ["config", "user.email", "t@t"]
+  gitRun pkgDir2 ["config", "user.name", "t"]
+  gitRun pkgDir2 ["remote", "add", "origin", bareOrg]
+  writeFile (pkgDir2 </> ".nvchecker.toml") $ unlines
+    [ "[ssot-demo]"
+    , "source = \"git\""
+    , "git = \"" <> upDir <> "\""
+    , "include_regex = 'v[0-9]+\\.[0-9]+\\.[0-9]+'"
+    , "prefix = \"v\""
+    ]
+  writeFile (pkgDir2 </> "KBUILD.kl") $ unlines
+    [ "meta {"
+    , "  name        = \"ssot-demo\""
+    , "  version     = \"0.1.0\""
+    , "  release     = 1"
+    , "  description = \"Single source of truth demo\""
+    , "  url         = \"https://example.org/ssot\""
+    , "  arch        = [\"any\"]"
+    , "  license     = [\"MIT\"]"
+    , "  depends     = [\"sh\"]"
+    , "  makedepends = [\"git\"]"
+    , "  sources     = [\"ssot::git+" <> upDir <> "#commit=" <> T.unpack o1 <> "\"]"
+    , "  sha256sums  = [\"SKIP\"]"
+    , "}"
+    , ""
+    , "entry package {"
+    , "  let {"
+    , "    SRCDIR = env.get MAUR_SRCDIR default=\".kbuild/src\""
+    , "    PKGDIR = env.get MAUR_PKGDIR"
+    , "  }"
+    , "  run install -Dm644 \"$SRCDIR/ssot/hello.txt\" \"$PKGDIR/usr/share/ssot-demo/hello.txt\""
+    , "}"
+    ]
+
+  exeSelf <- getExecutablePath
+  let distRoot = takeDirectory (takeDirectory (takeDirectory (takeDirectory (takeDirectory exeSelf))))
+      maurBin  = distRoot </> "x" </> "maur" </> "build" </> "maur" </> "maur"
+  hasMaurBin <- doesFileExist maurBin
+  baseEnv <- filter (\(k, _) -> k `notElem` ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"]) <$> getEnvironment
+  let runMaurIn dir args =
+        let cp = (proc maurBin args)
+              { cwd = Just dir
+              , env = Just (("XDG_CONFIG_HOME", xdgCfg) : ("XDG_CACHE_HOME", xdgCache) : ("XDG_STATE_HOME", xdgState) : baseEnv)
+              }
+        in readCreateProcessWithExitCode cp ""
+
+  rSsot <- if not hasMaurBin
+    then pure (Skip "end-to-end maur export -> bump -> push staleness gate" "maur binary not found")
+    else do
+      (ecExp, _, errExp)     <- runMaurIn pkgDir2 ["export"]
+      (ecChk1, _, errChk1)   <- runMaurIn pkgDir2 ["export", "--check"]
+      (ecBmp, outBmp, errBmp)<- runMaurIn pkgDir2 ["bump"]
+      (ecChk2, _, errChk2)   <- runMaurIn pkgDir2 ["export", "--check"]
+      pbAfterBmp <- readFile (pkgDir2 </> "PKGBUILD")
+      siAfterBmp <- readFile (pkgDir2 </> ".SRCINFO")
+      -- Commit bumped files and verify maur push --dry-run passes!
+      gitRun pkgDir2 ["add", "."]
+      gitRun pkgDir2 ["commit", "-q", "-m", "v0.2.0-1"]
+      (ecPushOk, _, errPushOk) <- runMaurIn pkgDir2 ["push", "--dry-run"]
+      -- Now mutate KBUILD.kl description without re-running maur export -> commit -> push --dry-run MUST fail closed!
+      kbCur <- BS8.unpack <$> BS.readFile (pkgDir2 </> "KBUILD.kl")
+      writeFile (pkgDir2 </> "KBUILD.kl") (T.unpack (T.replace "Single source of truth demo" "Changed description" (T.pack kbCur)))
+      gitRun pkgDir2 ["add", "KBUILD.kl"]
+      gitRun pkgDir2 ["commit", "-q", "-m", "stale"]
+      (ecChkStale, _, _)         <- runMaurIn pkgDir2 ["export", "--check"]
+      (ecPushStale, _, errStale) <- runMaurIn pkgDir2 ["push", "--dry-run"]
+      assertEq "end-to-end maur export -> maur bump regenerates PKGBUILD/.SRCINFO -> maur push rejects stale generated PKGBUILD"
+        ( (ExitSuccess, "", ExitSuccess, "", ExitSuccess, "", ExitSuccess, "")
+        , (True, True, True, ExitSuccess, "", True, True, True)
+        )
+        ( ( ecExp, if ecExp == ExitSuccess then "" else errExp
+          , ecChk1, if ecChk1 == ExitSuccess then "" else errChk1
+          , ecBmp, if ecBmp == ExitSuccess then "" else outBmp <> errBmp
+          , ecChk2, if ecChk2 == ExitSuccess then "" else errChk2
+          )
+        , ( isGeneratedPkgbuild (T.pack pbAfterBmp) && ("pkgver=0.2.0" `isInfixOf` pbAfterBmp) && (T.unpack o2 `isInfixOf` pbAfterBmp)
+          , ("pkgver = 0.2.0" `isInfixOf` siAfterBmp) && (T.unpack o2 `isInfixOf` siAfterBmp)
+          , "exported from KBUILD.kl" `isInfixOf` outBmp
+          , ecPushOk, if ecPushOk == ExitSuccess then "" else errPushOk
+          , ecChkStale /= ExitSuccess
+          , ecPushStale /= ExitSuccess
+          , "generated PKGBUILD is stale" `isInfixOf` errStale
+          )
+        )
+
+  removeDirectoryRecursive tmp
+  pure [rCli, rExportPure, rAutoPack, rSsot]
+
+-- ---------------------------------------------------------------------------
 -- Main
 
 main :: IO ()
@@ -3992,6 +4267,7 @@ main = do
     , testMultiForgeSync
     , testGithubAndAurInspectParity
     , testBumpAndNvChecker
+    , testKbuildPackageAndExport inSandbox
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]

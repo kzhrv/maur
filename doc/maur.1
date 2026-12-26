@@ -225,6 +225,52 @@ reports upstream vs local versions without modifying files;
 previews planned rewrites;
 .B \-\-force
 allows re-bumping the same version, downgrades, or prereleases.
+When
+.B PKGBUILD
+carries the
+.B maur export
+generated header,
+.B maur bump
+updates
+.B KBUILD.kl
+and regenerates
+.B PKGBUILD
+and
+.B .SRCINFO
+directly from it.
+.TP
+.BI export " [\-\-check] [\-\-stdout] [\-\-dir <d>]"
+Compile a native
+.B KBUILD.kl
+recipe (which must define
+.BR "entry package" )
+into an idiomatic Arch Linux
+.B PKGBUILD
+and canonical
+.B .SRCINFO
+so
+.B KBUILD.kl
+serves as the single source of truth for dual Tangled + AUR repositories.
+Validates
+.BR "kline check \-\-bounded" ,
+.BR "bash \-n" ,
+.BR "makepkg \-\-printsrcinfo" ,
+and dual-recipe parity before writing files, and fails closed on low-level
+kernel/sandbox primitives.
+.B \-\-stdout
+prints the generated
+.B PKGBUILD
+without writing;
+.B \-\-check
+verifies on-disk
+.B PKGBUILD
+and
+.B .SRCINFO
+match fresh output (also enforced automatically by
+.B maur push
+whenever a generated
+.B PKGBUILD
+is present).
 .TP
 .BI review " [flags] <pkg>" ", review \-\-list" ", review \-\-history [\-p] [\-\-plan] [\-\-builds] <pkg>"
 .TQ

@@ -11,6 +11,8 @@ module Maur.Cli
   , defaultPushOpts
   , BumpOpts (..)
   , defaultBumpOpts
+  , ExportOpts (..)
+  , defaultExportOpts
   , CommonFlags (..)
   , defaultCommonFlags
   , UpgradeOpts (..)
@@ -188,6 +190,23 @@ defaultBumpOpts = BumpOpts
   , boCommon  = defaultCommonFlags
   }
 
+-- | Options for @maur export@.
+data ExportOpts = ExportOpts
+  { eoCheck  :: !Bool
+  , eoStdout :: !Bool
+  , eoDir    :: !(Maybe Text)
+  , eoCommon :: !CommonFlags
+  }
+  deriving (Eq, Show)
+
+defaultExportOpts :: ExportOpts
+defaultExportOpts = ExportOpts
+  { eoCheck  = False
+  , eoStdout = False
+  , eoDir    = Nothing
+  , eoCommon = defaultCommonFlags
+  }
+
 data CliAction
   = ActHelp
   | ActUpgrade !UpgradeOpts
@@ -210,6 +229,7 @@ data CliAction
   | ActPull !CommonFlags !(Maybe Text) !(Maybe FilePath) -- ^ pull [<ref>] [dest]
   | ActPush !PushOpts                                -- ^ push [--create] [--dir <d>] [--regen-srcinfo] [--no-check]
   | ActBump !BumpOpts                                -- ^ bump [<version>] [--check] [--force] [--dry-run] [--dir <d>]
+  | ActExport !ExportOpts                            -- ^ export [--check] [--stdout] [--dir <d>]
   | ActInspect !FilePath
   | ActReview !CommonFlags !Text
   | ActReviewList
@@ -296,6 +316,7 @@ parseCliArgs ("init" : rest) = parseInitArgs defaultInitOpts rest
 parseCliArgs ("pull" : rest) = parsePullArgs rest
 parseCliArgs ("push" : rest) = parsePushArgs defaultPushOpts rest
 parseCliArgs ("bump" : rest) = parseBumpArgs defaultBumpOpts rest
+parseCliArgs ("export" : rest) = parseExportArgs defaultExportOpts rest
 parseCliArgs ["inspect", dir] = Right (ActInspect dir)
 parseCliArgs ("inspect" : _)  = Left "inspect expects a single directory path"
 parseCliArgs ["review", "--list"]            = Right ActReviewList
@@ -652,6 +673,18 @@ parseBumpArgs opts (arg : xs)
   | otherwise = case boVersion opts of
       Nothing -> parseBumpArgs opts { boVersion = Just (T.pack arg) } xs
       Just _  -> Left "bump expects at most one target version"
+
+parseExportArgs :: ExportOpts -> [String] -> Either Text CliAction
+parseExportArgs opts [] = Right (ActExport opts)
+parseExportArgs opts ("--check" : xs)  = parseExportArgs opts { eoCheck = True } xs
+parseExportArgs opts ("--stdout" : xs) = parseExportArgs opts { eoStdout = True } xs
+parseExportArgs opts ("--dir" : d : xs)
+  | null d    = Left "--dir requires a relative package directory"
+  | otherwise = parseExportArgs opts { eoDir = Just (T.pack d) } xs
+parseExportArgs opts (arg : xs)
+  | Just d <- stripPrefix "--dir=" arg, not (null d) =
+      parseExportArgs opts { eoDir = Just (T.pack d) } xs
+  | otherwise = Left ("unknown export argument: " <> T.pack arg)
 
 extractSearchInfoFlags :: [String] -> Either Text (SourceScope, Maybe ColorMode, [String])
 extractSearchInfoFlags = go ScopeDefault Nothing []

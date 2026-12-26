@@ -7,10 +7,14 @@ module Maur.Recipe
   , recipeDir
   , recipeBaseName
   , recipeVersion
+  , recipeEpoch
   , recipeDesc
   , recipeUrl
   , recipeArch
   , recipeLicense
+  , recipeGroups
+  , recipeOptions
+  , recipeBackup
   , recipeKindLabel
   , recipeDepends
   , recipeMakeDepends
@@ -23,6 +27,7 @@ module Maur.Recipe
   , recipeNoExtract
   , recipeSha256Sums
   , recipeValidPgpKeys
+  , recipeHasEntry
   ) where
 
 import Data.ByteString qualified as BS
@@ -105,9 +110,34 @@ recipeVersion :: Recipe -> Text
 recipeVersion (LegacyPkgbuild _ si) = fullVersion si
 recipeVersion (NativeKbuild _ m) =
   let ver = fromMaybe "0" (metaText "version" (cmMeta m))
-  in case metaText "release" (cmMeta m) of
-       Just rel -> ver <> "-" <> rel
-       Nothing  -> ver
+      base = case metaText "release" (cmMeta m) of
+        Just rel -> ver <> "-" <> rel
+        Nothing  -> ver
+  in case metaText "epoch" (cmMeta m) of
+       Just ep | not (T.null ep) -> ep <> ":" <> base
+       _                         -> base
+
+recipeEpoch :: Recipe -> Maybe Text
+recipeEpoch (LegacyPkgbuild _ si) = siEpoch si
+recipeEpoch (NativeKbuild _ m)    = metaText "epoch" (cmMeta m)
+
+recipeGroups :: Recipe -> [Text]
+recipeGroups (LegacyPkgbuild _ _) = []
+recipeGroups (NativeKbuild _ m)   = fromMaybe [] (metaTextList "groups" (cmMeta m))
+
+recipeOptions :: Recipe -> [Text]
+recipeOptions (LegacyPkgbuild _ _) = []
+recipeOptions (NativeKbuild _ m)   = fromMaybe [] (metaTextList "options" (cmMeta m))
+
+recipeBackup :: Recipe -> [Text]
+recipeBackup (LegacyPkgbuild _ _) = []
+recipeBackup (NativeKbuild _ m)   = fromMaybe [] (metaTextList "backup" (cmMeta m))
+
+-- | Whether a native @KBUILD.kl@ defines the named @entry \<name\>@.
+recipeHasEntry :: Text -> Recipe -> Bool
+recipeHasEntry _ (LegacyPkgbuild _ _) = False
+recipeHasEntry nm (NativeKbuild _ m)  =
+  either (const False) (const True) (selectEntry (Just nm) m)
 
 recipeDesc :: Recipe -> Text
 recipeDesc (LegacyPkgbuild _ si) = siPkgDesc si

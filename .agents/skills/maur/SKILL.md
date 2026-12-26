@@ -44,6 +44,7 @@ description: >-
   maur -G      <ref> [dest]               # clone locally without installing
   maur sources list | verify | prune      # verify Tangled DIDs & GitHub permanent repo_id/owner_id
   maur bump [--check|--dry-run] [<ver>]   # discover/bump upstream via .nvchecker.toml (GitHub/Tangled/Git)
+  maur export [--check|--stdout]          # compile KBUILD.kl (entry package) -> PKGBUILD + .SRCINFO
   ```
 - **Requires `maur auth login <handle>` (OAuth loopback or `--password`):**
   ```sh
@@ -74,8 +75,8 @@ When an offline build fails, `maur` prints a cold-path `seccomp_unotify` capabil
 
 ## 4. `KBUILD.kl` Authoring Gotchas
 
-- **Zero-exec binary extraction:** Never run untrusted `--appimage-extract`; use `readelf -h` (`e_shoff + e_shentsize * e_shnum`) + offline `unsquashfs -q -n -o $OFFSET` (`makedepends = ["squashfs-tools"]`).
-- **UTF-8 packing & `.MTREE`:** Before packing, `env.unset LC_ALL`, set `LANG=C`, `LC_CTYPE=C.UTF-8`, `LC_COLLATE=C`, emit `.MTREE` (`bsdtar --format=mtree | gzip -c -f -n`), and pack `.PKGINFO .MTREE ...` root-owned (`bsdtar --uid 0 --gid 0 --uname root --gname root --no-fflags | zstd` or `maur pack`). Read `PACKAGER = env.get PACKAGER default="Unknown Packager"`.
+- **Prefer `entry package` → synthesized `pack`:** Stage payload files into `PKGDIR = env.get MAUR_PKGDIR` (reading sources from `SRCDIR = env.get MAUR_SRCDIR default=".kbuild/src"`). `maur` runs `entry package` in `packageSandbox` (`map_root=true`, `net:none`) and synthesizes `pack` in `tidyPackSandbox` (`.PKGINFO` from `meta`, `LC_CTYPE=C.UTF-8`, `.MTREE`, root-owned `.pkg.tar.zst`, `.maur-packagelist`). Zero archive boilerplate and enables `maur export` single-source-of-truth `PKGBUILD` + `.SRCINFO` generation.
+- **Zero-exec binary extraction:** Never run untrusted `--appimage-extract`; use `readelf -h` (`e_shoff + e_shentsize * e_shnum`) + offline `unsquashfs -q -n -o $OFFSET` (`makedepends = ["squashfs-tools"]`, `options = ["!debug", "!strip"]`).
 - **Offline `entry check` (`MAUR_STAGE=check`):** Gate tests that bind loopback sockets, call `unshare(2)`, open PTYs, or install nested `seccomp_unotify`; keep pure/unit tests running offline.
 - **Go / Haskell:** In Go `entry prepare`, set `GOFLAGS="-modcacherw"` and respect `GOMODCACHE`; set `GOPROXY="off"` + `GOSUMDB="off"` in `build`/`check`. In Haskell tests, locate sibling binaries via `getExecutablePath`, not hardcoded `dist-newstyle/`.
 
@@ -86,7 +87,8 @@ When an offline build fails, `maur` prints a cold-path `seccomp_unotify` capabil
 Full step-by-step runbooks for self-hosted packages, foreign `-bin`/`-src` recipes, AUR migrations, and day-2 maintenance live in [references/workflows.md](./references/workflows.md). Core loop:
 
 ```sh
-maur bump --check && maur bump          # .nvchecker.toml -> atomic staged rewrite + digest/parity gates
+maur export [--check]                   # compile KBUILD.kl -> idiomatic PKGBUILD + .SRCINFO
+maur bump --check && maur bump          # .nvchecker.toml -> updates KBUILD.kl + re-exports PKGBUILD/.SRCINFO
 git diff -- KBUILD.kl PKGBUILD .SRCINFO
 maur build .                            # offline sandbox build + Checkpoint 2 .MTREE/SUID audit
 git commit -m "v<ver>-1" -- KBUILD.kl PKGBUILD .SRCINFO

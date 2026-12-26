@@ -57,6 +57,7 @@ library
     Maur.Github
     Maur.Forge
     Maur.Bump
+    Maur.Export
     Maur.Bindings
     Maur.Pacman
     Maur.Graph

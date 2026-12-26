@@ -63,10 +63,10 @@ Use this when **you maintain the upstream source code** and ship a native `KBUIL
 
 ### 1. Author `KBUILD.kl`
 
-Keep online dependency/source fetching in `entry prepare` (or declarative `meta.sources`), compilation in strictly offline `entry build`, and offline tests in `entry check`:
+Keep online dependency/source fetching in `entry prepare` (or declarative `meta.sources`), compilation in strictly offline `entry build`, offline tests in `entry check`, and staging into `$MAUR_PKGDIR` in `entry package`:
 
-- Use `PACKAGER = env.get PACKAGER default="Unknown Packager"` (never hardcode personal identities).
-- Before packing, unset `LC_ALL` and set `LANG=C`, `LC_CTYPE=C.UTF-8`, `LC_COLLATE=C` so Unicode paths archive cleanly, emit `.MTREE` via `bsdtar --format=mtree | gzip -c -f -n`, and pack `.PKGINFO .MTREE <entries...>` root-owned (`bsdtar --uid 0 --gid 0 --uname root --gname root --no-fflags | zstd`) — or call `maur pack`.
+- **First-class `entry package` → synthesized `pack` (recommended):** stage files into `PKGDIR = env.get MAUR_PKGDIR` (reading fetched sources from `SRCDIR = env.get MAUR_SRCDIR default=".kbuild/src"`). `maur` runs `entry package` under `packageSandbox` (`net:none`, `map_root=true`) and automatically synthesizes `entry pack` inside `tidyPackSandbox` — emitting `.PKGINFO` directly from `meta { ... }`, unsetting `LC_ALL` with `LC_CTYPE=C.UTF-8`, generating `.MTREE`, packing root-owned `.pkg.tar.zst`, and writing `.maur-packagelist`. No manual `.PKGINFO` heredoc, `bsdtar`/`zstd`, or `entry packagelist` needed.
+- **Single-source-of-truth AUR export (`maur export`):** any `KBUILD.kl` using `entry package` can generate an idiomatic `PKGBUILD` + `.SRCINFO` via `maur export` (and verify freshness via `maur export --check`, enforced automatically by `maur bump` and `maur push`).
 - Gate tests that require loopback sockets, nested `unshare(2)`, PTYs, or nested `seccomp_unotify` when `MAUR_STAGE=check`; keep all pure/unit tests running offline.
 - Add `/.kbuild/`, `/.home/`, `/.maur.lock`, and `/*.pkg.tar.zst` to `.gitignore`.
 
@@ -160,13 +160,19 @@ include_regex = 'v[0-9]+\.[0-9]+\.[0-9]+'
 prefix = "v"
 ```
 
-### 3. Zero-Execution Extraction for AppImages
+### 3. Zero-Execution Extraction for AppImages (`entry package` + `maur export`)
 
-Never execute an untrusted upstream AppImage (`--appimage-extract`) when you can extract its SquashFS payload statically. In both `KBUILD.kl` (`entry build`) and `PKGBUILD` (`prepare()`), add `squashfs-tools` to `makedepends`, list the AppImage in `noextract`, compute the Type-2 ELF64 section-table end offset with `readelf -h`, and extract offline with `unsquashfs -q -n -o`:
+Never execute an untrusted upstream AppImage (`--appimage-extract`) when you can extract its SquashFS payload statically. Write **one** `KBUILD.kl` with `makedepends = ["squashfs-tools"]`, `options = ["!debug", "!strip"]`, `noextract = ["my-app-<ver>-x86_64.AppImage"]`, and `entry package` reading `SRCDIR = env.get MAUR_SRCDIR default=".kbuild/src"` and `PKGDIR = env.get MAUR_PKGDIR`:
 
 ```text
+entry package {
   let {
-    OFFSET = capture {
+    NAME     = meta.get name
+    VER      = meta.get version
+    SRCDIR   = env.get MAUR_SRCDIR default=".kbuild/src"
+    PKGDIR   = env.get MAUR_PKGDIR
+    APPIMAGE = "$SRCDIR/my-app-${VER}-x86_64.AppImage"
+    OFFSET   = capture {
       pipe { readelf -h $APPIMAGE } {
         awk '/Start of section headers:/{o=$5} /Size of section headers:/{s=$5} /Number of section headers:/{n=$5} END{print o + s * n}'
       }
@@ -175,7 +181,19 @@ Never execute an untrusted upstream AppImage (`--appimage-extract`) when you can
   run test -n $OFFSET
   fs.mkdir "$PKGDIR/opt"
   run unsquashfs -q -n -o $OFFSET -d "$PKGDIR/opt/my-app" $APPIMAGE
+  ...
+}
 ```
+
+Then generate `PKGBUILD` + `.SRCINFO` directly from `KBUILD.kl`:
+
+```sh
+maur export --stdout   # review the generated PKGBUILD
+maur export            # writes validated PKGBUILD + .SRCINFO
+maur export --check    # verifies zero drift
+```
+
+On future releases, `maur bump` automatically detects the generated `PKGBUILD` header, updates `KBUILD.kl`, and regenerates `PKGBUILD` + `.SRCINFO` in lockstep.
 
 ### 4. Releasing a New Upstream Version
 
@@ -271,11 +289,11 @@ maur auth setup-git
 
 ### 2. Add `KBUILD.kl`, `.nvchecker.toml`, and Canonical Feedback
 
-1. Author a native `KBUILD.kl` at the repo root matching `PKGBUILD` metadata (`version`, `release`, `arch`, `depends`, `makedepends`, `optdepends`, `provides`, `conflicts`, `noextract`, `sources`, `sha256sums`).
+1. Author a native `KBUILD.kl` at the repo root using `entry package` (with `options`, `depends`, `makedepends`, `optdepends`, `provides`, `conflicts`, `noextract`, `sources`, `sha256sums`, and optional `maintainer`).
 2. Add `.nvchecker.toml` (retiring any ad-hoc `justfile` or bash update script).
 3. Update `.gitignore` to ignore `/.kbuild/`, `/.home/`, `/.maur.lock`, and `/*.pkg.tar.*`.
-4. Run `maur feedback setup` — this creates (or adopts) the canonical Tangled `package-feedback` ticket and writes `feedback_uri` into **both** `KBUILD.kl` (`meta.feedback_uri`) and `PKGBUILD` (`xdata`).
-5. Regenerate `.SRCINFO` (`makepkg --printsrcinfo > .SRCINFO`).
+4. Run `maur feedback setup` to create (or adopt) the canonical Tangled `package-feedback` ticket and record `feedback_uri` in `KBUILD.kl`.
+5. Run `maur export` to generate an idiomatic `PKGBUILD` + `.SRCINFO` directly from `KBUILD.kl` (or keep a hand-written `PKGBUILD` and run `makepkg --printsrcinfo > .SRCINFO` if the package uses exotic Bash-only hooks).
 
 ### 3. Verify Parity, Both Build Paths, and `aurweb` Gates
 

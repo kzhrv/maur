@@ -57,6 +57,7 @@ import Maur.Cli
   ( BumpOpts (..)
   , CliAction (..)
   , CommonFlags (..)
+  , ExportOpts (..)
   , InitOpts (..)
   , PushOpts (..)
   , SourceScope (..)
@@ -64,6 +65,10 @@ import Maur.Cli
   , UpgradeOpts (..)
   , defaultCommonFlags
   , parseCliArgs
+  )
+import Maur.Export
+  ( exportKbuildFile
+  , isGeneratedPkgbuild
   )
 import Maur.Bump
   ( ChecksumKind (..)
@@ -331,6 +336,8 @@ usage = unlines
   , "                                       Verify KBUILD.kl/.SRCINFO/parity/aurweb gates and sync-push across all forges"
   , "  maur bump [<ver>] [--check] [--dry-run] [--force] [--dir <d>]"
   , "                                       Discover or bump upstream version via .nvchecker.toml (GitHub/Tangled/Git)"
+  , "  maur export [--check] [--stdout] [--dir <d>]"
+  , "                                       Compile KBUILD.kl (with entry package) into PKGBUILD + .SRCINFO"
   , "  maur review [flags] <ref>            Inspect/diff (hiding .SRCINFO), run configured reviewers, and approve"
   , "  maur review --list                   List reviewed package commit watermarks"
   , "  maur review --history [-p] [--plan] [--builds] <pkg>"
@@ -819,21 +826,20 @@ resolveBuiltPkgFiles cfg workDir mRecipe wanted = do
 
 resolveAllBuiltPkgFiles :: MaurConfig -> FilePath -> Maybe Recipe -> IO [FilePath]
 resolveAllBuiltPkgFiles cfg workDir mRecipe = do
-  candidates <- case mRecipe of
-    Just (NativeKbuild _ _) -> do
-      entries <- sort <$> listDirectory workDir
-      pure [workDir </> f | f <- entries, ".pkg.tar" `isInfixOf` f, not (".sig" `isSuffixOf` f)]
-    _ -> do
-      let maurList = workDir </> ".maur-packagelist"
-      hasMaurList <- doesFileExist maurList
-      if hasMaurList
-        then filter (not . null) . lines . T.unpack <$> TIO.readFile maurList
-        else do
-          let cp = (proc (T.unpack (cfgMakepkgBin cfg)) ["--packagelist"]) { cwd = Just workDir }
-          (ec, out, _) <- readCreateProcessWithExitCode cp ""
-          case ec of
-            ExitSuccess -> pure (filter (not . null) (lines out))
-            ExitFailure _ -> pure []
+  let maurList = workDir </> ".maur-packagelist"
+  hasMaurList <- doesFileExist maurList
+  candidates <- if hasMaurList
+    then filter (not . null) . lines . T.unpack <$> TIO.readFile maurList
+    else case mRecipe of
+      Just (NativeKbuild _ _) -> do
+        entries <- sort <$> listDirectory workDir
+        pure [workDir </> f | f <- entries, ".pkg.tar" `isInfixOf` f, not (".sig" `isSuffixOf` f)]
+      _ -> do
+        let cp = (proc (T.unpack (cfgMakepkgBin cfg)) ["--packagelist"]) { cwd = Just workDir }
+        (ec, out, _) <- readCreateProcessWithExitCode cp ""
+        case ec of
+          ExitSuccess -> pure (filter (not . null) (lines out))
+          ExitFailure _ -> pure []
   filterM doesFileExist candidates
 
 filterUpToDateAur :: MaurConfig -> Map Text Text -> Map Text AurPkg -> [Text] -> IO [Text]
@@ -2137,6 +2143,9 @@ main = do
     ActBump opts ->
       runBumpAction (applyCommonFlags (boCommon opts) cfg0) opts
 
+    ActExport opts ->
+      runExportAction (applyCommonFlags (eoCommon opts) cfg0) opts
+
     ActInspect target -> do
       parsed <- classifyTargetRef (T.pack target) >>= either (dieCode 2) pure
       let printLocalInspect dir = do
@@ -3354,6 +3363,12 @@ runPushAction cfg opts = do
       else pure Nothing
 
     -- 3c. Cross-recipe parity check when both KBUILD.kl and PKGBUILD exist
+    when (hasKb && hasPb) $ do
+      pbDisk <- TE.decodeUtf8Lenient <$> BS.readFile pbPath
+      when (isGeneratedPkgbuild pbDisk) $ do
+        (freshPb, _) <- exportKbuildFile kbPath >>= either (die . ("pre-push generated PKGBUILD check failed: " <>)) pure
+        when (T.strip freshPb /= T.strip pbDisk) $
+          die "pre-push check failed: generated PKGBUILD is stale compared to KBUILD.kl (run `maur export`, commit, and retry)."
     pWarns <- checkLocalDualRecipeParity (cfgArch cfg) pkgDir
     when (not (null pWarns)) $ do
       forM_ pWarns (\w -> TIO.hPutStrLn stderr ("maur: " <> w))
@@ -3623,8 +3638,9 @@ runBumpAction cfg opts = do
       _ -> pure ()
 
     -- Determine authoritative rewritten target sources
+    let genPbMode = hasKb && hasPb && isGeneratedPkgbuild pbRaw0
     (pbVerUpdated, targetSources) <-
-      if hasPb
+      if hasPb && not genPbMode
         then do
           let pbUpdated = rewritePkgbuildVersion newVer (urCommitOid rel) pbRaw0
           TIO.writeFile (stDir </> "PKGBUILD") pbUpdated
@@ -3645,26 +3661,6 @@ runBumpAction cfg opts = do
         >>= either die pure
     forM_ logLines TIO.putStrLn
 
-    -- Finalize PKGBUILD + .SRCINFO in stagingDir and run bash -n / makepkg --verifysource
-    when hasPb $ do
-      let pbFinal = rewritePkgbuildChecksums pbKind pbSums pbVerUpdated
-      TIO.writeFile (stDir </> "PKGBUILD") pbFinal
-      (ecBn, _, errBn) <- readProcessWithExitCode "bash" ["-n", stDir </> "PKGBUILD"] ""
-      when (ecBn /= ExitSuccess) (die ("bash -n PKGBUILD failed: " <> T.strip (T.pack errBn)))
-      let cpSi2 = (proc (T.unpack (cfgMakepkgBin cfg)) ["--printsrcinfo"]) { cwd = Just stDir }
-      (ecSi2, siOut2, siErr2) <- readCreateProcessWithExitCode cpSi2 ""
-      when (ecSi2 /= ExitSuccess) (die ("makepkg --printsrcinfo failed: " <> T.strip (T.pack siErr2)))
-      TIO.writeFile (stDir </> ".SRCINFO") (T.pack siOut2)
-      -- Run makepkg --verifysource when all sources are non-git (avoids cloning huge git upstreams)
-      when (not (any isGitSourceSpec targetSources)) $ do
-        baseEnv <- filter (\(k, _) -> k /= "SRCDEST") <$> getEnvironment
-        let cpVs = (proc (T.unpack (cfgMakepkgBin cfg)) ["--verifysource"])
-              { cwd = Just stDir
-              , env = Just (("SRCDEST", bumpCacheDir) : baseEnv)
-              }
-        (ecVs, _, errVs) <- readCreateProcessWithExitCode cpVs ""
-        when (ecVs /= ExitSuccess) (die ("makepkg --verifysource failed: " <> T.strip (T.pack errVs)))
-
     -- Finalize KBUILD.kl in stagingDir and validate statically (kline check --bounded)
     when hasKb $ do
       kbFinal <- either die pure
@@ -3682,6 +3678,29 @@ runBumpAction cfg opts = do
             die ("updated KBUILD.kl entry '" <> nm <> "' contains an unbounded 'repeat'")
           Right _ -> pure ()
 
+    -- Finalize PKGBUILD + .SRCINFO in stagingDir (either freshly exported from KBUILD.kl or rewritten in place)
+    when hasPb $ do
+      pbFinal <-
+        if genPbMode
+          then fst <$> (exportKbuildFile (stDir </> "KBUILD.kl") >>= either die pure)
+          else pure (rewritePkgbuildChecksums pbKind pbSums pbVerUpdated)
+      TIO.writeFile (stDir </> "PKGBUILD") pbFinal
+      (ecBn, _, errBn) <- readProcessWithExitCode "bash" ["-n", stDir </> "PKGBUILD"] ""
+      when (ecBn /= ExitSuccess) (die ("bash -n PKGBUILD failed: " <> T.strip (T.pack errBn)))
+      let cpSi2 = (proc (T.unpack (cfgMakepkgBin cfg)) ["--printsrcinfo"]) { cwd = Just stDir }
+      (ecSi2, siOut2, siErr2) <- readCreateProcessWithExitCode cpSi2 ""
+      when (ecSi2 /= ExitSuccess) (die ("makepkg --printsrcinfo failed: " <> T.strip (T.pack siErr2)))
+      TIO.writeFile (stDir </> ".SRCINFO") (T.pack siOut2)
+      -- Run makepkg --verifysource when all sources are non-git (avoids cloning huge git upstreams)
+      when (not (any isGitSourceSpec targetSources)) $ do
+        baseEnv <- filter (\(k, _) -> k /= "SRCDEST") <$> getEnvironment
+        let cpVs = (proc (T.unpack (cfgMakepkgBin cfg)) ["--verifysource"])
+              { cwd = Just stDir
+              , env = Just (("SRCDEST", bumpCacheDir) : baseEnv)
+              }
+        (ecVs, _, errVs) <- readCreateProcessWithExitCode cpVs ""
+        when (ecVs /= ExitSuccess) (die ("makepkg --verifysource failed: " <> T.strip (T.pack errVs)))
+
     -- Dual-recipe parity gate before touching tracked files
     when (hasKb && hasPb) $ do
       pWarns <- checkLocalDualRecipeParity (cfgArch cfg) stDir
@@ -3696,9 +3715,92 @@ runBumpAction cfg opts = do
     when hasPb $ do
       copyFile (stDir </> "PKGBUILD") pbPath
       copyFile (stDir </> ".SRCINFO") siPath
-      TIO.putStrLn ("  -> Updated " <> T.pack pbPath)
+      TIO.putStrLn ("  -> Updated " <> T.pack pbPath <> (if genPbMode then " (exported from KBUILD.kl)" else ""))
       TIO.putStrLn ("  -> Updated " <> T.pack siPath)
 
   let changedFiles = ["KBUILD.kl" | hasKb] ++ ["PKGBUILD" | hasPb] ++ [".SRCINFO" | hasPb]
   TIO.putStrLn ("==> Updated " <> pkgBase <> " " <> oldVer <> "-" <> oldRel <> " -> " <> newVer <> "-1.")
   TIO.putStrLn ("Next: git diff -- " <> T.unwords changedFiles <> " && maur build . && git commit -m \"v" <> newVer <> "-1\" -- " <> T.unwords changedFiles <> " && maur push")
+
+-- ---------------------------------------------------------------------------
+-- Single-source-of-truth KBUILD.kl -> PKGBUILD + .SRCINFO export (`maur export`)
+
+runExportAction :: MaurConfig -> ExportOpts -> IO ()
+runExportAction cfg opts = do
+  cwdDir <- getCurrentDirectory
+  (ecTop, topOut, _) <- readProcessWithExitCode "git" ["-C", cwdDir, "rev-parse", "--show-toplevel"] ""
+  let mRepoRoot = if ecTop == ExitSuccess then Just (T.unpack (T.strip (T.pack topOut))) else Nothing
+      pkgDir = case eoDir opts of
+        Just d  -> fromMaybe cwdDir mRepoRoot </> T.unpack d
+        Nothing -> cwdDir
+      kbPath = pkgDir </> "KBUILD.kl"
+      pbPath = pkgDir </> "PKGBUILD"
+      siPath = pkgDir </> ".SRCINFO"
+
+  hasKb <- doesFileExist kbPath
+  when (not hasKb) $
+    die ("export: KBUILD.kl not found in " <> T.pack pkgDir)
+
+  -- Validate KBUILD.kl statically (kline check --bounded)
+  cm <- loadModuleFile kbPath >>= either (die . ("KBUILD.kl check failed: " <>) . formatDiag) pure
+  let checkEntries = case cmDefault cm of
+        Just c  -> [("default", c)]
+        Nothing -> [(nm, c) | nm <- cmEntryOrder cm, Just c <- [Map.lookup nm (cmEntries cm)]]
+  forM_ checkEntries $ \(nm, entry) ->
+    case verifyReport (lowerScript entry) of
+      Left errs ->
+        die ("KBUILD.kl verification failed in entry '" <> nm <> "': " <> T.intercalate "; " errs)
+      Right s | vsHasUnboundedRepeat s ->
+        die ("KBUILD.kl entry '" <> nm <> "' contains an unbounded 'repeat'")
+      Right _ -> pure ()
+
+  (pbTxt, siPure) <- exportKbuildFile kbPath >>= either die pure
+
+  when (eoStdout opts) $ do
+    TIO.putStr pbTxt
+    exitWith ExitSuccess
+
+  -- Stage, syntax-check, generate canonical .SRCINFO, and verify zero parity drift
+  (ecTmp, tmpOut, tmpErr) <- readProcessWithExitCode "mktemp" ["-d", "/tmp/maur-export-XXXXXX"] ""
+  when (ecTmp /= ExitSuccess) (die ("mktemp -d failed: " <> T.strip (T.pack tmpErr)))
+  let stagingDir = T.unpack (T.strip (T.pack tmpOut))
+
+  (pbFinal, siFinal) <- bracket (pure stagingDir) (\d -> do ex <- doesDirectoryExist d; when ex (removeDirectoryRecursive d)) $ \stDir -> do
+    copyFile kbPath (stDir </> "KBUILD.kl")
+    TIO.writeFile (stDir </> "PKGBUILD") pbTxt
+    (ecBn, _, errBn) <- readProcessWithExitCode "bash" ["-n", stDir </> "PKGBUILD"] ""
+    when (ecBn /= ExitSuccess) (die ("exported PKGBUILD failed bash -n: " <> T.strip (T.pack errBn)))
+    mMk <- findExecutable (T.unpack (cfgMakepkgBin cfg))
+    siTxt <- case mMk of
+      Just mkBin -> do
+        let cpSi = (proc mkBin ["--printsrcinfo"]) { cwd = Just stDir }
+        (ecSi, siOut, siErr) <- readCreateProcessWithExitCode cpSi ""
+        when (ecSi /= ExitSuccess) (die ("makepkg --printsrcinfo failed on exported PKGBUILD: " <> T.strip (T.pack siErr)))
+        pure (T.pack siOut)
+      Nothing -> pure siPure
+    TIO.writeFile (stDir </> ".SRCINFO") siTxt
+    pWarns <- checkLocalDualRecipeParity (cfgArch cfg) stDir
+    when (not (null pWarns)) $ do
+      forM_ pWarns (\w -> TIO.hPutStrLn stderr ("maur: " <> w))
+      die "export aborted: parity mismatch between KBUILD.kl and exported PKGBUILD/.SRCINFO."
+    pure (pbTxt, siTxt)
+
+  if eoCheck opts
+    then do
+      hasPb <- doesFileExist pbPath
+      hasSi <- doesFileExist siPath
+      when (not hasPb) (die ("export --check failed: PKGBUILD missing in " <> T.pack pkgDir))
+      when (not hasSi) (die ("export --check failed: .SRCINFO missing in " <> T.pack pkgDir))
+      diskPb <- TE.decodeUtf8Lenient <$> BS.readFile pbPath
+      diskSi <- TE.decodeUtf8Lenient <$> BS.readFile siPath
+      when (T.strip diskPb /= T.strip pbFinal) $
+        die "export --check failed: PKGBUILD is out of date with KBUILD.kl (run `maur export`)."
+      when (T.strip diskSi /= T.strip siFinal) $
+        die "export --check failed: .SRCINFO is out of date with KBUILD.kl (run `maur export`)."
+      TIO.putStrLn ("==> export --check: PKGBUILD and .SRCINFO match KBUILD.kl (" <> T.pack pkgDir <> ").")
+    else do
+      TIO.writeFile pbPath pbFinal
+      TIO.writeFile siPath siFinal
+      TIO.putStrLn ("==> Exported PKGBUILD and .SRCINFO from " <> T.pack kbPath)
+      TIO.putStrLn ("  -> Wrote " <> T.pack pbPath)
+      TIO.putStrLn ("  -> Wrote " <> T.pack siPath)

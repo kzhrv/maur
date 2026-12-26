@@ -503,7 +503,14 @@ maur checkupdates --github                     # check updates & provenance drif
 
 > For complete copy-pasteable maintainer playbooks — self-hosted repos, foreign `-bin` AppImages, foreign `-src` / `#commit=` packages, migrating existing AUR packages, and day-2 maintenance — see **[WORKFLOWS.md](WORKFLOWS.md)**.
 
-A package repository can ship `KBUILD.kl` alone, `PKGBUILD`+`.SRCINFO` alone, or **both together** (for flat AUR + Tangled repos). `maur` validates dual-recipe parity across `version`, `arch`, `depends`, `makedepends`, `optdepends`, `provides`, `conflicts`, `sources`, `sha256sums`, and `feedback_uri`.
+A package repository can ship `KBUILD.kl` alone, `PKGBUILD`+`.SRCINFO` alone, or **both together** (for flat AUR + Tangled repos). When a `KBUILD.kl` defines `entry package` (staging files into `$MAUR_PKGDIR`), `maur` synthesizes the entire `pack` step automatically (`.PKGINFO` + `LC_CTYPE=C.UTF-8` + `.MTREE` + root-owned `.pkg.tar.zst` + `.maur-packagelist`) **and** can compile `KBUILD.kl` directly into an idiomatic `PKGBUILD` + `.SRCINFO` via `maur export` — eliminating both archive boilerplate and dual-recipe drift.
+
+```sh
+# Generate (or verify) PKGBUILD + .SRCINFO from KBUILD.kl as the single source of truth:
+maur export --stdout                           # preview generated PKGBUILD
+maur export                                    # write validated PKGBUILD + .SRCINFO
+maur export --check                            # fail if PKGBUILD/.SRCINFO drifted from KBUILD.kl
+```
 
 Add a standard `.nvchecker.toml` (explicitly allowed by `aurweb` and compatible with `nvchecker` / `pkgctl version check`) to enable automated upstream version discovery across **GitHub**, **Tangled**, and **Git** for both binary and source recipes:
 
@@ -569,6 +576,7 @@ Before touching any remote, `maur push` enforces **all-or-nothing gates**:
 | [Maur.Tangled](src/Maur/Tangled.hs) / [Maur.Github](src/Maur/Github.hs) | Tangled ATProto/knot bridge (`maur-tangled`) and pure-Haskell GitHub REST/raw consumer (`repo_id`/`owner_id` provenance, code/repo search) |
 | [Maur.Forge](src/Maur/Forge.hs) | Multi-forge remote classifier (`ForgeTangled`/`ForgeGithub`/`ForgeAur`), `aurweb` tree policy gates, refspec/tag planner & sync status |
 | [Maur.Bump](src/Maur/Bump.hs) | `.nvchecker.toml` parser (`github`/`tangled`/`git`), linear-time regex & Arch `vercmp`, GitHub/Tangled CIDv1 digest verification, and preservative `KBUILD.kl`/`PKGBUILD` rewriters |
+| [Maur.Export](src/Maur/Export.hs) | Single-source-of-truth compiler lowering `KBUILD.kl` (`entry package`) to idiomatic `PKGBUILD` + `.SRCINFO` (fail-closed on sandbox primitives) |
 | [Maur.Pacman](src/Maur/Pacman.hs) / [Maur.Graph](src/Maur/Graph.hs) | `pacman` / `vercmp` queries, unified multi-forge topological dependency solver, dependency `/opt/*` derivation |
 | [Maur.Sandbox](src/Maur/Sandbox.hs) | Polymorphic `kline` `Prefix` sandboxes (`fetch`, `prepare`, `build`, `package`, `tidy`, `pack`) with `pivot_root`, `pid_ns` + private `/proc`, Landlock & composable `seccomp_deny` |
 | [Maur.Kbuild](src/Maur/Kbuild.hs) / [Maur.Pipeline](src/Maur/Pipeline.hs) | `KBUILD.kl` `autoPrepareProg`, UTF-8-safe `.MTREE` + `.pkg.tar.zst` `packArchiveProg`, and full stage pipelines |
@@ -616,6 +624,7 @@ maur init [<name>] [--here] [--aur] [--github[=<o/r>]] [--no-tangled] [--local-o
 maur pull [<ref>] [dest]
 maur push [--to <r,...>|--only <r>] [--tags] [--status] [--dry-run] [--regen-srcinfo]
 maur bump [<ver>] [--check] [--dry-run] [--force] [--dir <d>]
+maur export [--check] [--stdout] [--dir <d>]
 maur pack <recipe-dir> <staging-pkgdir> [out.pkg.tar.zst]
 maur config | checkupdates [--devel] [--aur|--tangled|--github] | clean [--all] [--dry-run] | completions bash|zsh|fish
 ```

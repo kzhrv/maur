@@ -15,6 +15,8 @@ module Maur.Pipeline
   , stageBuild
   , stageBuildIn
   , stageCheckIn
+  , stagePackageIn
+  , stagePackIn
   , stageInstall
   , stageInstallIn
   , stageInstallFiles
@@ -35,10 +37,10 @@ import Kline.Frontend.Lower (lowerScript)
 
 import Maur.Aur (aurGitUrl)
 import Maur.Config (MaurConfig (..), SandboxPolicy (..), pkgCacheDir, renderColorMode)
-import Maur.Kbuild (autoPrepareProg)
+import Maur.Kbuild (autoPrepareProg, kbuildAutoPackProg, kbuildStagingPkgDir)
 import Maur.Pacman (pacmanInstallPkgFilesProg, pacmanSyncUpgradeProg)
-import Maur.Recipe (Recipe (..), recipeBaseName, recipeDir, recipeSources, recipeValidPgpKeys)
-import Maur.Sandbox (buildSandbox, fetchSandbox, prepareSandbox, stageEnvPrefix)
+import Maur.Recipe (Recipe (..), recipeBaseName, recipeDir, recipeHasEntry, recipeSources, recipeValidPgpKeys)
+import Maur.Sandbox (buildSandbox, fetchSandbox, packageSandbox, prepareSandbox, stageEnvPrefix, tidyPackSandbox)
 import Maur.Source (SourceId (..), githubCloneDir, sanitizeDid, sourceKey, tangledCloneDir)
 import Maur.Tangled (TangledPushToken (..))
 
@@ -198,10 +200,10 @@ stagePrepareIn cfg pkgBase workDir mRecipe =
       body    = case mRecipe of
         Just r@(NativeKbuild _ m) ->
           case selectEntry (Just "prepare") m of
-            Right c -> closed (prepHome >> recvPgp >> cd (lit (T.pack workDir)) >> liftAbort (lowerScript c))
+            Right c -> closed (prepHome >> envSet "MAUR_SRCDIR" (lit (T.pack (workDir </> ".kbuild" </> "src"))) >> recvPgp >> cd (lit (T.pack workDir)) >> liftAbort (lowerScript c))
             Left _
               | not (null (recipeSources r)) ->
-                  closed (prepHome >> recvPgp >> cd (lit (T.pack workDir)) >> liftAbort (autoPrepareProg workDir r))
+                  closed (prepHome >> envSet "MAUR_SRCDIR" (lit (T.pack (workDir </> ".kbuild" </> "src"))) >> recvPgp >> cd (lit (T.pack workDir)) >> liftAbort (autoPrepareProg workDir r))
               | otherwise -> closed (exit 0)
         _ -> closed $ do
           prepHome
@@ -232,7 +234,7 @@ stageBuildIn cfg pkgBase workDir mRecipe =
       body      = case mRecipe of
         Just (NativeKbuild _ m) ->
           case selectEntry (Just "build") m of
-            Right c -> closed (prepHome >> cd (lit (T.pack workDir)) >> liftAbort (lowerScript c))
+            Right c -> closed (prepHome >> envSet "MAUR_SRCDIR" (lit (T.pack (workDir </> ".kbuild" </> "src"))) >> cd (lit (T.pack workDir)) >> liftAbort (lowerScript c))
             Left _  -> closed (exit 0)
         _ -> closed $ do
           prepHome
@@ -252,10 +254,41 @@ stageCheckIn cfg pkgBase workDir mRecipe
   | not (cfgRunCheck cfg) = closed (exit 0)
   | Just (NativeKbuild _ m) <- mRecipe
   , Right c <- selectEntry (Just "check") m =
-      let body = closed (cd (lit (T.pack workDir)) >> liftAbort (lowerScript c))
+      let body = closed (envSet "MAUR_SRCDIR" (lit (T.pack (workDir </> ".kbuild" </> "src"))) >> cd (lit (T.pack workDir)) >> liftAbort (lowerScript c))
       in prefix (stageEnvPrefix cfg "check" pkgBase workDir) $
            prefix (buildSandbox cfg pkgBase workDir) body
   | otherwise = closed (exit 0)
+
+-- | Stage 4c: @package@ — runs @KBUILD.kl@ @entry package@ inside strictly
+-- offline @packageSandbox@ (@map_root=true@), exposing @MAUR_SRCDIR@ and a
+-- freshly cleaned @MAUR_PKGDIR@.
+stagePackageIn :: KlineTerm r => MaurConfig -> Text -> FilePath -> Recipe -> Closed r
+stagePackageIn cfg pkgBase workDir recipe@(NativeKbuild _ m)
+  | Right c <- selectEntry (Just "package") m =
+      let isoHome = workDir </> ".home"
+          srcDir  = workDir </> ".kbuild" </> "src"
+          pkgDir  = kbuildStagingPkgDir workDir recipe
+          body = closed $ do
+            fsMkdir (lit (T.pack (isoHome </> ".cache")))
+            fsMkdir (lit (T.pack (isoHome </> ".config")))
+            guard (closed (exec (lit "rm") [ArgVal (lit "-rf"), ArgVal (lit (T.pack pkgDir))]))
+            fsMkdir (lit (T.pack pkgDir))
+            envSet "MAUR_SRCDIR" (lit (T.pack srcDir))
+            envSet "MAUR_PKGDIR" (lit (T.pack pkgDir))
+            cd (lit (T.pack workDir))
+            liftAbort (lowerScript c)
+      in prefix (stageEnvPrefix cfg "package" pkgBase workDir) $
+           prefix (packageSandbox cfg pkgBase workDir) body
+stagePackageIn _ _ _ _ = closed (exit 0)
+
+-- | Stage 4d: synthesized @pack@ — runs 'kbuildAutoPackProg' inside minimal
+-- @tidyPackSandbox@ (@net:none@, @map_root=true@) after @entry package@.
+stagePackIn :: KlineTerm r => MaurConfig -> Text -> FilePath -> Recipe -> Closed r
+stagePackIn cfg pkgBase workDir recipe@(NativeKbuild _ _) =
+  prefix (stageEnvPrefix cfg "pack" pkgBase workDir) $
+    prefix (tidyPackSandbox cfg workDir) $
+      kbuildAutoPackProg (cfgArch cfg) workDir recipe
+stagePackIn _ _ _ _ = closed (exit 0)
 
 -- | Stage 5: @install@ — delegate package installation cleanly to @pacman -U@
 -- using @.maur-packagelist@ (or @KBUILD.kl@'s @entry packagelist@ / @makepkg --packagelist@)
@@ -272,8 +305,16 @@ stageInstallIn cfg pkgBase workDir mRecipe asDeps =
       listProducer = case mRecipe of
         Just (NativeKbuild _ m) ->
           case selectEntry (Just "packagelist") m of
-            Right c -> lowerScript c
-            Left _  -> closed (exec (lit "ls") [ArgVal (lit "-1")])
+            Right c -> closed $
+              branchTail
+                (CondIsFile (lit ".maur-packagelist"))
+                (closed (exec (lit "cat") [ArgVal (lit ".maur-packagelist")]))
+                (lowerScript c)
+            Left _  -> closed $
+              branchTail
+                (CondIsFile (lit ".maur-packagelist"))
+                (closed (exec (lit "cat") [ArgVal (lit ".maur-packagelist")]))
+                (closed (exec (lit "ls") [ArgVal (lit "-1")]))
         _ -> closed $
           branchTail
             (CondIsFile (lit ".maur-packagelist"))
@@ -328,25 +369,27 @@ buildLocalRecipePipeline cfg recipe doInstall =
         NativeKbuild _ m  ->
           either (const False) (const True) (selectEntry (Just "prepare") m)
             || not (null (recipeSources recipe))
+      hasBuild = case recipe of
+        NativeKbuild _ _ -> recipeHasEntry "build" recipe
+        _                -> True
       hasCheck = cfgRunCheck cfg && case recipe of
-        NativeKbuild _ m -> either (const False) (const True) (selectEntry (Just "check") m)
+        NativeKbuild _ _ -> recipeHasEntry "check" recipe
         _                -> False
-  in closed $ do
-       if hasPrep
-         then guard (stagePrepareIn cfg pkgBase workDir mRec)
-         else pure ()
-       if hasCheck || doInstall
-         then do
-           guard (stageBuildIn cfg pkgBase workDir mRec)
-           if hasCheck
-             then if doInstall
-               then do
-                 guard (stageCheckIn cfg pkgBase workDir mRec)
-                 liftAbort (stageInstallIn cfg pkgBase workDir mRec False)
-               else liftAbort (stageCheckIn cfg pkgBase workDir mRec)
-             else liftAbort (stageInstallIn cfg pkgBase workDir mRec False)
-         else
-           liftAbort (stageBuildIn cfg pkgBase workDir mRec)
+      hasPkg = case recipe of
+        NativeKbuild _ _ -> recipeHasEntry "package" recipe
+        _                -> False
+      stages =
+        [stagePrepareIn cfg pkgBase workDir mRec | hasPrep]
+        ++ [stageBuildIn cfg pkgBase workDir mRec | hasBuild]
+        ++ [stageCheckIn cfg pkgBase workDir mRec | hasCheck]
+        ++ [stagePackageIn cfg pkgBase workDir recipe | hasPkg]
+        ++ [stagePackIn cfg pkgBase workDir recipe | hasPkg]
+        ++ [stageInstallIn cfg pkgBase workDir mRec False | doInstall]
+  in runSeq stages
+  where
+    runSeq []       = closed (exit 0)
+    runSeq [lastS]  = lastS
+    runSeq (s : ss) = closed (guard s >> liftAbort (runSeq ss))
 
 -- | Pipeline stages after @fetch@ and @review@: @prepare -> build [-> install]@.
 buildAfterReviewPipeline
