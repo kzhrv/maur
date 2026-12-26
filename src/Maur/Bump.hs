@@ -29,11 +29,16 @@ module Maur.Bump
   , detectPkgbuildChecksumKind
   , computeFileChecksum
   , verifyAssetDigest
+  , verifySrcInfoFiles
+  , runSandboxedMakepkgRead
+  , runSandboxedPrintSrcInfo
   , downloadAndVerifySources
   ) where
 
-import Control.Monad (foldM)
+import Control.Exception (bracket)
+import Control.Monad (foldM, when)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import Data.ByteString qualified as BS
 import Data.Char (isAlpha, isAlphaNum, isDigit, isHexDigit, isSpace, ord)
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IM
@@ -44,13 +49,17 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Data.Word (Word8)
 import Numeric (showHex)
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, removeDirectoryRecursive)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
+import System.Posix.Types (Fd (..))
 import System.Process (readProcessWithExitCode)
 
+import Kline (closed, exit, fdRead, fdWrite, guard, liftAbort, lit)
+import Kline.Backend.Posix (runPosix)
 import Kline.Frontend.Check (checkModule)
 import Kline.Frontend.Parser (parseScript)
 import Kline.Frontend.Span (formatDiag)
@@ -59,6 +68,8 @@ import Maur.Config (MaurConfig (..))
 import Maur.Github (decodeGithubCommitSha, discoverGithubToken, githubApiBase)
 import Maur.Json (JVal (..), jArr, jBool, jField, jStr, parseJson)
 import Maur.Kbuild (GitRef (..), SourceSpec (..), parseSourceSpec)
+import Maur.Pipeline (sandboxedMakepkgReadProg)
+import Maur.SrcInfo (SrcInfo, checksumCmd, effectiveSourceEntries)
 import Maur.Tangled (TangledResolvedRepo (..), renderTangledError, tangledResolve)
 
 -- | How a @source = "github"@ entry queries GitHub for versions.
@@ -1322,6 +1333,106 @@ verifyAssetDigest digests fname url actualSha =
          | otherwise ->
              Left ("upstream release digest mismatch for " <> fname
                     <> ": expected " <> expSha <> ", downloaded " <> actualSha)
+
+-- | Pure offline verification replacing @makepkg --verifysource@:
+-- verifies every HTTP(S) and local file referenced in a freshly parsed
+-- @.SRCINFO@ against its declared integrity checksums in @downloadDir@ or
+-- @recipeDir@, failing closed on any missing file or digest mismatch with
+-- zero @PKGBUILD@ execution and zero network fallback.
+verifySrcInfoFiles
+  :: Text     -- ^ Host architecture (e.g. @"x86_64"@)
+  -> FilePath -- ^ Recipe directory (for local non-URL source files)
+  -> FilePath -- ^ Bump download cache directory (for HTTP(S) source files)
+  -> SrcInfo
+  -> IO (Either Text ())
+verifySrcInfoFiles arch recipeDir downloadDir si =
+  goEntries (effectiveSourceEntries arch si)
+  where
+    goEntries [] = pure (Right ())
+    goEntries ((rawSrc, algoSums) : rest) =
+      case parseSourceSpec rawSrc of
+        SrcGit {} -> goEntries rest
+        SrcHttp fname _ -> do
+          let fp = downloadDir </> T.unpack fname
+          verifyOneFile fname fp algoSums >>= \case
+            Left err -> pure (Left err)
+            Right () -> goEntries rest
+        SrcLocal fname -> do
+          let fp = recipeDir </> T.unpack fname
+          verifyOneFile fname fp algoSums >>= \case
+            Left err -> pure (Left err)
+            Right () -> goEntries rest
+
+    verifyOneFile fname fp algoSums = do
+      ex <- doesFileExist fp
+      if not ex
+        then pure (Left ("offline source verification failed: missing file '" <> fname <> "' at " <> T.pack fp))
+        else goAlgos fname fp algoSums
+
+    goAlgos _ _ [] = pure (Right ())
+    goAlgos fname fp ((algo, expectedRaw) : rest)
+      | T.null expectedRaw || T.toUpper expectedRaw == "SKIP" = goAlgos fname fp rest
+      | otherwise = do
+          let bin = T.unpack (checksumCmd algo)
+          (ec, out, err) <- readProcessWithExitCode bin [fp] ""
+          case ec of
+            ExitFailure c ->
+              pure (Left (T.pack bin <> " failed (exit " <> T.pack (show c) <> ") verifying " <> fname <> ": " <> T.strip (T.pack err)))
+            ExitSuccess ->
+              case words out of
+                (actualStr : _)
+                  | T.toLower (T.pack actualStr) == T.toLower expectedRaw -> goAlgos fname fp rest
+                  | otherwise ->
+                      pure (Left ("offline checksum mismatch for " <> fname <> " (" <> T.pack bin
+                        <> "): expected " <> T.toLower expectedRaw <> ", got " <> T.toLower (T.pack actualStr)))
+                [] ->
+                  pure (Left (T.pack bin <> " returned empty output verifying " <> fname))
+
+-- | Run a read-only metadata @makepkg@ query (such as @--printsrcinfo@ or
+-- @--packagelist@) inside 'Maur.Sandbox.srcinfoSandbox' (rootless
+-- @pivot_root@, @net:none@, @pkgDir@ read-only at @/work@, Landlock,
+-- hardened seccomp, strict @rlimit@, and 15 s timeout).
+--
+-- Stdout and stderr are opened on FDs 1 and 2 inside a forked @guard@ child
+-- BEFORE entering @pivot_root@/Landlock so the sandbox exposes zero writable
+-- host paths while staying single-threaded for GHC @-V0@.
+runSandboxedMakepkgRead :: MaurConfig -> FilePath -> [Text] -> IO (Either Text Text)
+runSandboxedMakepkgRead cfg pkgDir mkArgs = do
+  canonDir <- canonicalizePath pkgDir
+  (ecTmp, tmpOut, tmpErr) <- readProcessWithExitCode "mktemp" ["-d", "/tmp/maur-srcinfo-XXXXXX"] ""
+  case ecTmp of
+    ExitFailure _ -> pure (Left ("mktemp -d failed: " <> T.strip (T.pack tmpErr)))
+    ExitSuccess -> do
+      let ioDir   = T.unpack (T.strip (T.pack tmpOut))
+          outFile = ioDir </> "stdout"
+          errFile = ioDir </> "stderr"
+      bracket (pure ioDir) (\d -> do ex <- doesDirectoryExist d; when ex (removeDirectoryRecursive d)) $ \_ -> do
+        rc <- runPosix [] $ closed $ do
+          guard $ closed $ do
+            fdRead  (Fd 0) (lit "/dev/null")
+            fdWrite (Fd 1) (lit (T.pack outFile))
+            fdWrite (Fd 2) (lit (T.pack errFile))
+            liftAbort (sandboxedMakepkgReadProg cfg canonDir mkArgs)
+          exit 0
+        outTxt <- do
+          ex <- doesFileExist outFile
+          if ex then TE.decodeUtf8Lenient <$> BS.readFile outFile else pure ""
+        errTxt <- do
+          ex <- doesFileExist errFile
+          if ex then TE.decodeUtf8Lenient <$> BS.readFile errFile else pure ""
+        if rc == 0
+          then pure (Right outTxt)
+          else
+            let detail = T.strip errTxt
+                msg    = if T.null detail
+                           then "sandboxed makepkg " <> T.unwords mkArgs <> " failed (exit " <> T.pack (show rc) <> ")"
+                           else "sandboxed makepkg " <> T.unwords mkArgs <> " failed (exit " <> T.pack (show rc) <> "): " <> detail
+            in pure (Left msg)
+
+-- | Strictly offline, read-only sandboxed @makepkg --printsrcinfo@.
+runSandboxedPrintSrcInfo :: MaurConfig -> FilePath -> IO (Either Text Text)
+runSandboxedPrintSrcInfo cfg pkgDir =
+  runSandboxedMakepkgRead cfg pkgDir ["--printsrcinfo"]
 
 -- | Download HTTP(S) sources into @downloadDir@ (reusing cached files only
 -- when their SHA-256 already matches an upstream digest), verify every asset

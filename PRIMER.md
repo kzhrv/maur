@@ -533,7 +533,8 @@ maur bump --dry-run
 # Discover latest upstream release (or bump to an explicit version), download into
 # $XDG_CACHE_HOME/maur/bump/<pkg>/, verify GitHub assets[].digest / Tangled CIDv1
 # SHA-256 digests, rewrite KBUILD.kl + PKGBUILD + .SRCINFO atomically, and verify
-# kline check --bounded, bash -n, makepkg --verifysource, and dual-recipe parity:
+# kline check --bounded, bash -n, pure offline checksum verification, and dual-recipe parity
+# (zero host `makepkg` calls: pure Haskell for exported PKGBUILDs, read-only `srcinfoSandbox` for hand-written PKGBUILDs):
 maur bump
 maur bump 0.53.0
 maur bump --force                              # refresh checksums or allow downgrade/prerelease
@@ -558,7 +559,7 @@ maur push --regen-srcinfo                      # regenerates .SRCINFO and refuse
 ```
 
 Before touching any remote, `maur push` enforces **all-or-nothing gates**:
-1. Clean git working tree, `kline check --bounded` + `Verify` on `KBUILD.kl`, fresh `.SRCINFO` matching `makepkg --printsrcinfo`, zero dual-recipe parity drift, and `feedback_uri` repo-DID authority against the Tangled remote.
+1. Clean git working tree, `kline check --bounded` + `Verify` on `KBUILD.kl`, fresh generated `PKGBUILD` (when exported) and fresh `.SRCINFO` (computed purely from `KBUILD.kl` or inside the read-only offline `srcinfoSandbox` for hand-written `PKGBUILD`s), zero dual-recipe parity drift, and `feedback_uri` repo-DID authority against the Tangled remote.
 2. When targeting an `aur` remote: SSH transport (`ssh://aur@aur.archlinux.org/<pkg>.git`), root `PKGBUILD` + `.SRCINFO`, matching `pkgbase`, flat tree (zero subdirectories), blobs ≤ 250 KiB, allowed dotfiles only (`.SRCINFO`, `.gitignore`, `.nvchecker.toml`), always pushing `HEAD:master` and never pushing `refs/tags/*`.
 
 ---
@@ -578,7 +579,7 @@ Before touching any remote, `maur push` enforces **all-or-nothing gates**:
 | [Maur.Bump](src/Maur/Bump.hs) | `.nvchecker.toml` parser (`github`/`tangled`/`git`), linear-time regex & Arch `vercmp`, GitHub/Tangled CIDv1 digest verification, and preservative `KBUILD.kl`/`PKGBUILD` rewriters |
 | [Maur.Export](src/Maur/Export.hs) | Single-source-of-truth compiler lowering `KBUILD.kl` (`entry package`) to idiomatic `PKGBUILD` + `.SRCINFO` (fail-closed on sandbox primitives) |
 | [Maur.Pacman](src/Maur/Pacman.hs) / [Maur.Graph](src/Maur/Graph.hs) | `pacman` / `vercmp` queries, unified multi-forge topological dependency solver, dependency `/opt/*` derivation |
-| [Maur.Sandbox](src/Maur/Sandbox.hs) | Polymorphic `kline` `Prefix` sandboxes (`fetch`, `prepare`, `build`, `package`, `tidy`, `pack`) with `pivot_root`, `pid_ns` + private `/proc`, Landlock & composable `seccomp_deny` |
+| [Maur.Sandbox](src/Maur/Sandbox.hs) | Polymorphic `kline` `Prefix` sandboxes (`fetch`, `prepare`, `build`, `package`, `tidy`, `pack`, read-only `srcinfo`) with `pivot_root`, `pid_ns` + private `/proc`, Landlock & composable `seccomp_deny` |
 | [Maur.Kbuild](src/Maur/Kbuild.hs) / [Maur.Pipeline](src/Maur/Pipeline.hs) | `KBUILD.kl` `autoPrepareProg`, UTF-8-safe `.MTREE` + `.pkg.tar.zst` `packArchiveProg`, and full stage pipelines |
 | [Maur.Plan](src/Maur/Plan.hs) / [Maur.Crypto](src/Maur/Crypto.hs) | Canonical `plan.kl` compiler, `PKGBUILD` step splitter, `Kline.Backend.Verify`-backed `bsCaps` & semantic `plan_delta`, `kline`-backed SHA-256, `diagnoseStepFailure`, `--step` + delegation to `Kline.Repl`, `.MTREE` risk analysis |
 | [Maur.Review](src/Maur/Review.hs) / [Maur.Ledger](src/Maur/Ledger.hs) | Hardened batch diff review, TOCTOU verification, external reviewers, 2-checkpoint `ledger.git` |

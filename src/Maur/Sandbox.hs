@@ -21,6 +21,8 @@ module Maur.Sandbox
   , buildSandbox
   , packageSandbox
   , tidyPackSandbox
+  , srcinfoSandbox
+  , srcinfoGuestDir
   , sharedCacheGuestPath
   , choosePivotStagingDir
   ) where
@@ -380,6 +382,98 @@ tidyPackSandbox cfg workDir =
         , spTmpfsBuild         = Nothing
         }
   in offlineRootlessSandbox sp1 "maur-pack" True workDir
+
+-- | In-sandbox directory path where 'srcinfoSandbox' mounts @pkgDir@ read-only.
+srcinfoGuestDir :: MaurConfig -> FilePath -> FilePath
+srcinfoGuestDir cfg pkgDir
+  | spEnablePivotRoot (cfgSandbox cfg) = "/work"
+  | otherwise                          = pkgDir
+
+-- | Strictly offline, read-only sandbox for evaluating hand-written @PKGBUILD@
+-- metadata queries (@makepkg --printsrcinfo@ / @--packagelist@):
+--
+-- * Rootless @user+net+mount+uts+pid@ namespace (@map_root=false@)
+-- * @pivot_root@ into minimal RO @tmpfs@ rootfs mounting @pkgDir@ read-only at
+--   @/work@ (neither host paths/usernames nor host @$HOME@ exist inside)
+-- * Private non-executable 16 MiB @/tmp@, zero @/var/lib/pacman@, zero @/opt@,
+--   zero @/run@, zero shared caches
+-- * @cap.drop@, strict @rlimit@ (4 MiB fsize, 10 s CPU, 256 FDs, 0 core),
+--   @no_new_privs@, Landlock (@LLRead /work@, @LLNetNone@), and hardened seccomp.
+srcinfoSandbox :: KlineOpen r => MaurConfig -> FilePath -> Prefix r
+srcinfoSandbox cfg pkgDir = do
+  let sp       = cfgSandbox cfg
+      usePivot = spEnablePivotRoot sp
+      usePid   = usePivot && spEnablePidNs sp
+      guestDir = srcinfoGuestDir cfg pkgDir
+      newRoot  = choosePivotStagingDir [pkgDir]
+      g p      = lit (T.pack (guestMount newRoot p))
+  subreaper
+  pdeathsig SigTerm
+  fdCloseFrom (Fd 10)
+  envSet "HOME"            (lit "/tmp")
+  envSet "XDG_CACHE_HOME"  (lit "/tmp")
+  envSet "XDG_CONFIG_HOME" (lit "/tmp")
+  envSet "BUILDDIR"        (lit "/tmp")
+  envSet "PKGDEST"         (lit "/tmp")
+  envSet "SRCDEST"         (lit "/tmp")
+  envSet "SRCPKGDEST"      (lit "/tmp")
+  envSet "LOGDEST"         (lit "/tmp")
+  unshare ([NsUser, NsNet, NsMount, NsUts] ++ [NsPid | usePid]) False
+  setHostname (lit "maur-srcinfo")
+  if usePivot
+    then do
+      mountTmpfs (lit (T.pack newRoot)) (Just (32 * 1024 * 1024))
+      mountBindRo (lit "/usr") (g "/usr")
+      mountSymlink (lit "usr/bin") (g "/bin")
+      mountSymlink (lit "usr/bin") (g "/sbin")
+      mountSymlink (lit "usr/lib") (g "/lib")
+      mountSymlink (lit "usr/lib") (g "/lib64")
+      mountBindRo (lit "/etc") (g "/etc")
+      if spEnablePidNs sp
+        then mountProc (g "/proc")
+        else mountBindRw (lit "/proc") (g "/proc")
+      mountTmpfs (g "/dev") (Just (2 * 1024 * 1024))
+      mountBindRw (lit "/dev/null")    (g "/dev/null")
+      mountBindRw (lit "/dev/zero")    (g "/dev/zero")
+      mountBindRw (lit "/dev/full")    (g "/dev/full")
+      mountBindRo (lit "/dev/random")  (g "/dev/random")
+      mountBindRo (lit "/dev/urandom") (g "/dev/urandom")
+      mountSymlink (lit "/proc/self/fd")   (g "/dev/fd")
+      mountSymlink (lit "/proc/self/fd/0") (g "/dev/stdin")
+      mountSymlink (lit "/proc/self/fd/1") (g "/dev/stdout")
+      mountSymlink (lit "/proc/self/fd/2") (g "/dev/stderr")
+      mountTmpfs (g "/tmp") (Just (16 * 1024 * 1024))
+      mountBindRo (lit (T.pack pkgDir)) (g "/work")
+      pivotRoot (lit (T.pack newRoot))
+      mountRemountRo (lit "/")
+      mountRemountRo (lit "/dev")
+    else do
+      whenPrefix (not (isUnderTmp pkgDir)) $
+        mountTmpfs (lit "/tmp") (Just (16 * 1024 * 1024))
+  capDrop []
+  rlimit
+    [ (RlimFsize, 4 * 1024 * 1024)
+    , (RlimCpu, 10)
+    , (RlimNofile, 256)
+    , (RlimCore, 0)
+    ]
+  noNewPrivs
+  whenPrefix (spEnableLandlock sp) $
+    landlock
+      [ LLPath LLReadExec (lit "/usr")
+      , LLPath LLRead (lit "/etc")
+      , LLPath LLRead (lit "/proc")
+      , LLPath LLRead (lit "/dev")
+      , LLPath LLReadWrite (lit "/dev/null")
+      , LLPath LLReadWrite (lit "/dev/zero")
+      , LLPath LLReadWrite (lit "/dev/full")
+      , LLPath LLReadWrite (lit "/tmp")
+      , LLPath LLRead (lit (T.pack guestDir))
+      , LLNetNone
+      , LLScope LLScopeSignals
+      ]
+  whenPrefix (spEnableSeccomp sp) $
+    seccomp (sandboxSeccompSpec sp)
 
 offlineRootlessSandbox :: KlineOpen r => SandboxPolicy -> Text -> Bool -> FilePath -> Prefix r
 offlineRootlessSandbox sp hostName mapRoot workDir = do

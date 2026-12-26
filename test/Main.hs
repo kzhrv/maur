@@ -18,11 +18,12 @@ import System.Posix.Process (ProcessStatus (..), exitImmediately, forkProcess, g
 import System.Posix.Types (Fd (..))
 import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode, readProcessWithExitCode)
 
-import Kline (Arg (..), Closed, KlineTerm, LockMode (..), Sig (..), arg, closed, exec, exit, lit, prefix)
+import Kline (Arg (..), Closed, KlineTerm, LandlockAccess (..), LandlockRule (..), LockMode (..), NsKind (..), Sig (..), arg, closed, exec, exit, lit, prefix)
 import Kline.Backend.Plan (renderPlan)
 import Kline.Backend.Posix (AuditEvent (..), runPosix, runPosixAudited)
 import Kline.Backend.Sim (MockOS (..), SimMount (..), defaultMockOS, runSim)
 import Kline.Backend.Verify (VerifySummary (..), verify, verifyReport)
+import Kline.Frontend.Check (SecState (..))
 import Kline.Frontend.Meta (MetaVal (..))
 
 import Maur.Aur (AurPkg (..), AurRemoteRecipe (..), aurGitUrl, aurInfoUrl, aurPlainBlobUrl, aurSearchByProvidesUrl, aurSearchUrl, decodeAurResponse, parseAurRemoteRecipe, sortSearchResults)
@@ -59,9 +60,11 @@ import Maur.Bump
   , rewritePkgbuildChecksums
   , rewritePkgbuildVersion
   , rewriteSourceEntry
+  , runSandboxedPrintSrcInfo
   , selectBestRelease
   , selectNvEntry
   , verifyAssetDigest
+  , verifySrcInfoFiles
   )
 import Maur.Cli (BumpOpts (..), CliAction (..), CommonFlags (..), ExportOpts (..), InitOpts (..), PushOpts (..), SourceScope (..), SourcesOp (..), UpgradeOpts (..), defaultBumpOpts, defaultCommonFlags, defaultExportOpts, defaultInitOpts, defaultPushOpts, defaultUpgradeOpts, parseCliArgs)
 import Maur.Export (exportKbuildFile, isGeneratedPkgbuild)
@@ -188,6 +191,7 @@ import Maur.Pacman
 import Maur.Pipeline
   ( buildLocalRecipePipeline
   , fullBuildPipeline
+  , sandboxedPrintSrcInfoProg
   , stageBuild
   , stageFetchSource
   , stageInstall
@@ -2848,8 +2852,8 @@ testPhase2TangledIntegration = do
 --     init -> push (stale .SRCINFO / --regen-srcinfo / parity / kline check)
 --     -> pull -> auth setup-git -> sandboxed build + tangled/KBUILD.kl check
 
-testPhase3And4SocialAndPublishing :: IO [TestResult]
-testPhase3And4SocialAndPublishing = do
+testPhase3And4SocialAndPublishing :: Bool -> IO [TestResult]
+testPhase3And4SocialAndPublishing inSandbox = do
   p <- getProcessID
   let tmp = "/tmp/maur-p34-test-" <> show p
   createDirectoryIfMissing True tmp
@@ -2971,84 +2975,85 @@ testPhase3And4SocialAndPublishing = do
               }
         readCreateProcessWithExitCode cp ""
 
-  -- 4a. Dual init + --kbuild-only + --pkgbuild-only
-  (ecInitDual, _, _) <- runMaurIn tmp ["init", "demo-dual", "--local-only"]
-  (ecInitKb, _, _)   <- runMaurIn tmp ["init", "demo-kb", "--local-only", "--kbuild-only"]
-  (ecInitPb, _, _)   <- runMaurIn tmp ["init", "demo-pb", "--local-only", "--pkgbuild-only"]
-  let dualDir = tmp </> "demo-dual"
-      kbDir   = tmp </> "demo-kb"
-      pbDir   = tmp </> "demo-pb"
-  dualFiles <- (,,) <$> doesFileExist (dualDir </> "KBUILD.kl") <*> doesFileExist (dualDir </> "PKGBUILD") <*> doesFileExist (dualDir </> ".SRCINFO")
-  kbFiles   <- (,)  <$> doesFileExist (kbDir </> "KBUILD.kl")   <*> (not <$> doesFileExist (kbDir </> "PKGBUILD"))
-  pbFiles   <- (,,) <$> (not <$> doesFileExist (pbDir </> "KBUILD.kl")) <*> doesFileExist (pbDir </> "PKGBUILD") <*> doesFileExist (pbDir </> ".SRCINFO")
+  rMaintainer <- skipIfSandboxed inSandbox "Maintainer lifecycle: dual/single init, stale .SRCINFO, --regen-srcinfo commit gate, dual parity, kline check, pull, auth setup-git & tangled/KBUILD.kl" $ do
+    -- 4a. Dual init + --kbuild-only + --pkgbuild-only
+    (ecInitDual, _, _) <- runMaurIn tmp ["init", "demo-dual", "--local-only"]
+    (ecInitKb, _, _)   <- runMaurIn tmp ["init", "demo-kb", "--local-only", "--kbuild-only"]
+    (ecInitPb, _, _)   <- runMaurIn tmp ["init", "demo-pb", "--local-only", "--pkgbuild-only"]
+    let dualDir = tmp </> "demo-dual"
+        kbDir   = tmp </> "demo-kb"
+        pbDir   = tmp </> "demo-pb"
+    dualFiles <- (,,) <$> doesFileExist (dualDir </> "KBUILD.kl") <*> doesFileExist (dualDir </> "PKGBUILD") <*> doesFileExist (dualDir </> ".SRCINFO")
+    kbFiles   <- (,)  <$> doesFileExist (kbDir </> "KBUILD.kl")   <*> (not <$> doesFileExist (kbDir </> "PKGBUILD"))
+    pbFiles   <- (,,) <$> (not <$> doesFileExist (pbDir </> "KBUILD.kl")) <*> doesFileExist (pbDir </> "PKGBUILD") <*> doesFileExist (pbDir </> ".SRCINFO")
 
-  -- 4b. Wire bare remote, commit, push succeeds!
-  let bareDir = tmp </> "bare.git"
-  createDirectoryIfMissing True bareDir
-  _ <- runGitIn bareDir ["init", "--bare", "-q", "-b", "main"]
-  _ <- runGitIn dualDir ["remote", "add", "origin", bareDir]
-  _ <- runGitIn dualDir ["add", "."]
-  _ <- runGitIn dualDir ["commit", "-q", "-m", "initial dual recipe"]
-  (ecPush1, _, errPush1) <- runMaurIn dualDir ["push"]
+    -- 4b. Wire bare remote, commit, push succeeds!
+    let bareDir = tmp </> "bare.git"
+    createDirectoryIfMissing True bareDir
+    _ <- runGitIn bareDir ["init", "--bare", "-q", "-b", "main"]
+    _ <- runGitIn dualDir ["remote", "add", "origin", bareDir]
+    _ <- runGitIn dualDir ["add", "."]
+    _ <- runGitIn dualDir ["commit", "-q", "-m", "initial dual recipe"]
+    (ecPush1, _, errPush1) <- runMaurIn dualDir ["push"]
 
-  -- 4c. Bump PKGBUILD pkgver without updating .SRCINFO -> push MUST refuse!
-  pb1 <- BS.readFile (dualDir </> "PKGBUILD")
-  BS.writeFile (dualDir </> "PKGBUILD") (BS8.pack (T.unpack (T.replace "pkgver=0.1.0" "pkgver=0.2.0" (T.pack (BS8.unpack pb1)))))
-  _ <- runGitIn dualDir ["commit", "-q", "-am", "bump pkgver only"]
-  (ecPushStale, _, errPushStale) <- runMaurIn dualDir ["push"]
+    -- 4c. Bump PKGBUILD pkgver without updating .SRCINFO -> push MUST refuse!
+    pb1 <- BS.readFile (dualDir </> "PKGBUILD")
+    BS.writeFile (dualDir </> "PKGBUILD") (BS8.pack (T.unpack (T.replace "pkgver=0.1.0" "pkgver=0.2.0" (T.pack (BS8.unpack pb1)))))
+    _ <- runGitIn dualDir ["commit", "-q", "-am", "bump pkgver only"]
+    (ecPushStale, _, errPushStale) <- runMaurIn dualDir ["push"]
 
-  -- 4d. --regen-srcinfo writes .SRCINFO on disk and refuses to push (exit 2, never auto-committing!)
-  (ecRegen, _, _) <- runMaurIn dualDir ["push", "--regen-srcinfo"]
-  (_, statusAfterRegen, _) <- runGitIn dualDir ["status", "--porcelain"]
-  let regenDirtyUncommitted = ".SRCINFO" `isInfixOf` statusAfterRegen
+    -- 4d. --regen-srcinfo writes .SRCINFO on disk and refuses to push (exit 2, never auto-committing!)
+    (ecRegen, _, _) <- runMaurIn dualDir ["push", "--regen-srcinfo"]
+    (_, statusAfterRegen, _) <- runGitIn dualDir ["status", "--porcelain"]
+    let regenDirtyUncommitted = ".SRCINFO" `isInfixOf` statusAfterRegen
 
-  -- 4e. Commit .SRCINFO while KBUILD.kl is still 0.1.0 -> push MUST refuse on dual-recipe parity drift!
-  _ <- runGitIn dualDir ["add", ".SRCINFO"]
-  _ <- runGitIn dualDir ["commit", "-q", "-m", "update srcinfo"]
-  (ecPushDrift, _, errPushDrift) <- runMaurIn dualDir ["push"]
+    -- 4e. Commit .SRCINFO while KBUILD.kl is still 0.1.0 -> push MUST refuse on dual-recipe parity drift!
+    _ <- runGitIn dualDir ["add", ".SRCINFO"]
+    _ <- runGitIn dualDir ["commit", "-q", "-m", "update srcinfo"]
+    (ecPushDrift, _, errPushDrift) <- runMaurIn dualDir ["push"]
 
-  -- 4f. Sync KBUILD.kl to 0.2.0 + commit -> push MUST succeed!
-  kb1 <- BS.readFile (dualDir </> "KBUILD.kl")
-  BS.writeFile (dualDir </> "KBUILD.kl") (BS8.pack (T.unpack (T.replace "version = \"0.1.0\"" "version = \"0.2.0\"" (T.pack (BS8.unpack kb1)))))
-  _ <- runGitIn dualDir ["commit", "-q", "-am", "sync kbuild version"]
-  (ecPush2, _, errPush2) <- runMaurIn dualDir ["push"]
+    -- 4f. Sync KBUILD.kl to 0.2.0 + commit -> push MUST succeed!
+    kb1 <- BS.readFile (dualDir </> "KBUILD.kl")
+    BS.writeFile (dualDir </> "KBUILD.kl") (BS8.pack (T.unpack (T.replace "version = \"0.1.0\"" "version = \"0.2.0\"" (T.pack (BS8.unpack kb1)))))
+    _ <- runGitIn dualDir ["commit", "-q", "-am", "sync kbuild version"]
+    (ecPush2, _, errPush2) <- runMaurIn dualDir ["push"]
 
-  -- 4g. Break KBUILD.kl syntax -> push MUST refuse via kline check gate!
-  writeFile (dualDir </> "KBUILD.kl") "meta { broken syntax\n"
-  _ <- runGitIn dualDir ["commit", "-q", "-am", "break kbuild"]
-  (ecPushBadKb, _, errPushBadKb) <- runMaurIn dualDir ["push"]
+    -- 4g. Break KBUILD.kl syntax -> push MUST refuse via kline check gate!
+    writeFile (dualDir </> "KBUILD.kl") "meta { broken syntax\n"
+    _ <- runGitIn dualDir ["commit", "-q", "-am", "break kbuild"]
+    (ecPushBadKb, _, errPushBadKb) <- runMaurIn dualDir ["push"]
 
-  -- 4h. `maur pull` fast-forward in a second clone + `maur auth setup-git --account=alice.test`
-  let clone2 = tmp </> "clone2"
-  _ <- runGitIn tmp ["clone", "-q", bareDir, clone2]
-  (ecPull, _, _) <- runMaurIn clone2 ["pull"]
-  _ <- runGitIn clone2 ["remote", "set-url", "origin", "https://knot1.tangled.sh/did:plc:demo123"]
-  (ecSetupGit, _, _) <- runMaurIn clone2 ["auth", "setup-git", "--account=alice.test"]
-  (_, credVals, _) <- runGitIn clone2 ["config", "--local", "--get-all", "credential.https://knot1.tangled.sh.helper"]
-  (_, pinnedUser, _) <- runGitIn clone2 ["config", "--local", "--get", "maur.user"]
+    -- 4h. `maur pull` fast-forward in a second clone + `maur auth setup-git --account=alice.test`
+    let clone2 = tmp </> "clone2"
+    _ <- runGitIn tmp ["clone", "-q", bareDir, clone2]
+    (ecPull, _, _) <- runMaurIn clone2 ["pull"]
+    _ <- runGitIn clone2 ["remote", "set-url", "origin", "https://knot1.tangled.sh/did:plc:demo123"]
+    (ecSetupGit, _, _) <- runMaurIn clone2 ["auth", "setup-git", "--account=alice.test"]
+    (_, credVals, _) <- runGitIn clone2 ["config", "--local", "--get-all", "credential.https://knot1.tangled.sh.helper"]
+    (_, pinnedUser, _) <- runGitIn clone2 ["config", "--local", "--get", "maur.user"]
 
-  -- 4i. Verify `tangled/KBUILD.kl` passes `maur inspect tangled` and `maur plan tangled`
-  (ecInspectT, outInspectT, _) <- runMaurIn repoCwd ["inspect", "tangled"]
-  (ecPlanT, outPlanT, _)       <- runMaurIn repoCwd ["plan", "tangled"]
+    -- 4i. Verify `tangled/KBUILD.kl` passes `maur inspect tangled` and `maur plan tangled`
+    (ecInspectT, outInspectT, _) <- runMaurIn repoCwd ["inspect", "tangled"]
+    (ecPlanT, outPlanT, _)       <- runMaurIn repoCwd ["plan", "tangled"]
 
-  rMaintainer <- assertEq "Maintainer lifecycle: dual/single init, stale .SRCINFO, --regen-srcinfo commit gate, dual parity, kline check, pull, auth setup-git & tangled/KBUILD.kl"
-    ( (ExitSuccess, ExitSuccess, ExitSuccess)
-    , ((True, True, True), (True, True), (True, True, True))
-    , (ExitSuccess, True, ExitFailure 2, True)
-    , (True, ExitSuccess, True)
-    , (ExitSuccess, ExitSuccess, ["", "!maur-tangled git-credential"], "alice.test")
-    , (ExitSuccess, True, ExitSuccess, True)
-    )
-    ( (ecInitDual, ecInitKb, ecInitPb)
-    , (dualFiles, kbFiles, pbFiles)
-    , (ecPush1, ecPushStale /= ExitSuccess && "stale" `isInfixOf` errPushStale, ecRegen, regenDirtyUncommitted)
-    , (ecPushDrift /= ExitSuccess && "drift" `isInfixOf` errPushDrift, ecPush2, ecPushBadKb /= ExitSuccess && "KBUILD.kl" `isInfixOf` errPushBadKb)
-    , (ecPull, ecSetupGit, T.lines (T.pack credVals), T.strip (T.pack pinnedUser))
-    , (ecInspectT, "maur-tangled" `isInfixOf` outInspectT, ecPlanT, "schema = \"maur.plan/v1\"" `isInfixOf` outPlanT)
-    )
+    when (ecPush1 /= ExitSuccess) (hPutStrLn stderr ("debug push1: " <> errPush1))
+    when (ecPush2 /= ExitSuccess) (hPutStrLn stderr ("debug push2: " <> errPush2))
 
-  when (ecPush1 /= ExitSuccess) (hPutStrLn stderr ("debug push1: " <> errPush1))
-  when (ecPush2 /= ExitSuccess) (hPutStrLn stderr ("debug push2: " <> errPush2))
+    assertEq "Maintainer lifecycle: dual/single init, stale .SRCINFO, --regen-srcinfo commit gate, dual parity, kline check, pull, auth setup-git & tangled/KBUILD.kl"
+      ( (ExitSuccess, ExitSuccess, ExitSuccess)
+      , ((True, True, True), (True, True), (True, True, True))
+      , (ExitSuccess, True, ExitFailure 2, True)
+      , (True, ExitSuccess, True)
+      , (ExitSuccess, ExitSuccess, ["", "!maur-tangled git-credential"], "alice.test")
+      , (ExitSuccess, True, ExitSuccess, True)
+      )
+      ( (ecInitDual, ecInitKb, ecInitPb)
+      , (dualFiles, kbFiles, pbFiles)
+      , (ecPush1, ecPushStale /= ExitSuccess && "stale" `isInfixOf` errPushStale, ecRegen, regenDirtyUncommitted)
+      , (ecPushDrift /= ExitSuccess && "drift" `isInfixOf` errPushDrift, ecPush2, ecPushBadKb /= ExitSuccess && "KBUILD.kl" `isInfixOf` errPushBadKb)
+      , (ecPull, ecSetupGit, T.lines (T.pack credVals), T.strip (T.pack pinnedUser))
+      , (ecInspectT, "maur-tangled" `isInfixOf` outInspectT, ecPlanT, "schema = \"maur.plan/v1\"" `isInfixOf` outPlanT)
+      )
 
   removeDirectoryRecursive tmp
   pure [rXdata, rP34Dec, rP34Cli, rMaintainer]
@@ -3242,8 +3247,8 @@ testKlineConstraintIntegration inSandbox = do
 -- ---------------------------------------------------------------------------
 -- 21. Multi-Forge Maintainer Sync (Tangled / GitHub / AUR SSH)
 
-testMultiForgeSync :: IO [TestResult]
-testMultiForgeSync = do
+testMultiForgeSync :: Bool -> IO [TestResult]
+testMultiForgeSync inSandbox = do
   -- 1. Remote URL classification, refspecs, tag policy, and default selection (excluding upstream!)
   let rOrigin   = GitRemote "origin"   "https://knot1.tangled.sh/did:plc:repo1"          (classifyRemoteUrl (Just "knot1.tangled.sh") "https://knot1.tangled.sh/did:plc:repo1")
       rGithub   = GitRemote "github"   "https://github.com/alice/demo.git"               (classifyRemoteUrl (Just "knot1.tangled.sh") "https://github.com/alice/demo.git")
@@ -3358,45 +3363,46 @@ testMultiForgeSync = do
               }
         readCreateProcessWithExitCode cp ""
 
-  (ecInit, _, _) <- runMaurIn tmp ["init", "mf-pkg", "--local-only", "--aur", "--github=alice/mf-pkg"]
-  let pkgDir  = tmp </> "mf-pkg"
-      bareDir = tmp </> "origin-bare.git"
-  createDirectoryIfMissing True bareDir
-  _ <- runGitIn bareDir ["init", "-q", "--bare", "-b", "main"]
-  _ <- runGitIn pkgDir  ["remote", "add", "origin", bareDir]
-  _ <- runGitIn pkgDir  ["add", "KBUILD.kl", "PKGBUILD", ".SRCINFO"]
-  _ <- runGitIn pkgDir  ["commit", "-q", "-m", "init"]
+  rLive <- skipIfSandboxed inSandbox "live multi-forge init/--status/--dry-run and all-or-nothing AUR gate atomicity before pushing origin" $ do
+    (ecInit, _, _) <- runMaurIn tmp ["init", "mf-pkg", "--local-only", "--aur", "--github=alice/mf-pkg"]
+    let pkgDir  = tmp </> "mf-pkg"
+        bareDir = tmp </> "origin-bare.git"
+    createDirectoryIfMissing True bareDir
+    _ <- runGitIn bareDir ["init", "-q", "--bare", "-b", "main"]
+    _ <- runGitIn pkgDir  ["remote", "add", "origin", bareDir]
+    _ <- runGitIn pkgDir  ["add", "KBUILD.kl", "PKGBUILD", ".SRCINFO"]
+    _ <- runGitIn pkgDir  ["commit", "-q", "-m", "init"]
 
-  -- 4a. --status reports all 3 remotes and passing aurweb gates
-  (ecStOk, outStOk, _) <- runMaurIn pkgDir ["push", "--status"]
-  -- 4b. --dry-run --tags plans origin (HEAD:main + --tags), github (HEAD:main + --tags), aur (HEAD:master, tags skipped)
-  (ecDryOk, outDryOk, _) <- runMaurIn pkgDir ["push", "--dry-run", "--tags"]
+    -- 4a. --status reports all 3 remotes and passing aurweb gates
+    (ecStOk, outStOk, _) <- runMaurIn pkgDir ["push", "--status"]
+    -- 4b. --dry-run --tags plans origin (HEAD:main + --tags), github (HEAD:main + --tags), aur (HEAD:master, tags skipped)
+    (ecDryOk, outDryOk, _) <- runMaurIn pkgDir ["push", "--dry-run", "--tags"]
 
-  -- 4c. Commit a subdirectory -> AUR gate MUST fail BEFORE pushing to origin (all-or-nothing atomicity!)
-  createDirectoryIfMissing True (pkgDir </> "sub")
-  writeFile (pkgDir </> "sub" </> "nested.txt") "nope\n"
-  _ <- runGitIn pkgDir ["add", "sub/nested.txt"]
-  _ <- runGitIn pkgDir ["commit", "-q", "-m", "add subdir"]
-  (ecAtomFail, _, errAtomFail) <- runMaurIn pkgDir ["push"]
-  (_, bareRefsAfterFail, _)    <- runGitIn bareDir ["for-each-ref", "refs/heads"]
+    -- 4c. Commit a subdirectory -> AUR gate MUST fail BEFORE pushing to origin (all-or-nothing atomicity!)
+    createDirectoryIfMissing True (pkgDir </> "sub")
+    writeFile (pkgDir </> "sub" </> "nested.txt") "nope\n"
+    _ <- runGitIn pkgDir ["add", "sub/nested.txt"]
+    _ <- runGitIn pkgDir ["commit", "-q", "-m", "add subdir"]
+    (ecAtomFail, _, errAtomFail) <- runMaurIn pkgDir ["push"]
+    (_, bareRefsAfterFail, _)    <- runGitIn bareDir ["for-each-ref", "refs/heads"]
 
-  -- 4d. Narrowing to --only origin skips AUR gate and succeeds!
-  (ecOnlyOrigin, _, _)         <- runMaurIn pkgDir ["push", "--only", "origin"]
-  (_, bareRefsAfterOrigin, _)  <- runGitIn bareDir ["for-each-ref", "refs/heads"]
+    -- 4d. Narrowing to --only origin skips AUR gate and succeeds!
+    (ecOnlyOrigin, _, _)         <- runMaurIn pkgDir ["push", "--only", "origin"]
+    (_, bareRefsAfterOrigin, _)  <- runGitIn bareDir ["for-each-ref", "refs/heads"]
 
-  rLive <- assertEq "live multi-forge init/--status/--dry-run and all-or-nothing AUR gate atomicity before pushing origin"
-    ( ExitSuccess
-    , ExitSuccess, True, True
-    , ExitSuccess, True, True
-    , True, True, ""
-    , ExitSuccess, True
-    )
-    ( ecInit
-    , ecStOk, "aur [aur] -> master" `isInfixOf` outStOk, "aurweb gates: ok" `isInfixOf` outStOk
-    , ecDryOk, "github [github]: git push github HEAD:main + --tags" `isInfixOf` outDryOk, "aur [aur]: git push aur HEAD:master (tags skipped on AUR)" `isInfixOf` outDryOk
-    , ecAtomFail /= ExitSuccess, "forbids subdirectories" `isInfixOf` errAtomFail, bareRefsAfterFail
-    , ecOnlyOrigin, "refs/heads/main" `isInfixOf` bareRefsAfterOrigin
-    )
+    assertEq "live multi-forge init/--status/--dry-run and all-or-nothing AUR gate atomicity before pushing origin"
+      ( ExitSuccess
+      , ExitSuccess, True, True
+      , ExitSuccess, True, True
+      , True, True, ""
+      , ExitSuccess, True
+      )
+      ( ecInit
+      , ecStOk, "aur [aur] -> master" `isInfixOf` outStOk, "aurweb gates: ok" `isInfixOf` outStOk
+      , ecDryOk, "github [github]: git push github HEAD:main + --tags" `isInfixOf` outDryOk, "aur [aur]: git push aur HEAD:master (tags skipped on AUR)" `isInfixOf` outDryOk
+      , ecAtomFail /= ExitSuccess, "forbids subdirectories" `isInfixOf` errAtomFail, bareRefsAfterFail
+      , ecOnlyOrigin, "refs/heads/main" `isInfixOf` bareRefsAfterOrigin
+      )
 
   removeDirectoryRecursive tmp
   pure [rClassify, rAurTree, rCli, rLive]
@@ -3598,8 +3604,8 @@ testGithubAndAurInspectParity = do
 -- ---------------------------------------------------------------------------
 -- Upstream version discovery (.nvchecker.toml) & atomic recipe bumping
 
-testBumpAndNvChecker :: IO [TestResult]
-testBumpAndNvChecker = do
+testBumpAndNvChecker :: Bool -> IO [TestResult]
+testBumpAndNvChecker inSandbox = do
   -- 1. CLI parsing for `maur bump`
   rCli <- assertEq "CLI parses maur bump flags, explicit version, and rejects extras"
     ( Right (ActBump defaultBumpOpts)
@@ -3926,7 +3932,7 @@ testBumpAndNvChecker = do
 
   rLive <- if not hasMaurBin
     then pure (Skip "live maur bump against local git upstream" ("maur binary not found at " <> maurBin))
-    else do
+    else skipIfSandboxed inSandbox "live maur bump updates dual KBUILD.kl + PKGBUILD + .SRCINFO cleanly, enforces parity, and refuses downgrades" $ do
       (ecChk, outChk, _) <- runMaurIn pkgDir ["bump", "--check"]
       (ecDry, outDry, _) <- runMaurIn pkgDir ["bump", "--dry-run"]
       kbAfterDry <- readFile (pkgDir </> "KBUILD.kl")
@@ -4238,6 +4244,124 @@ testKbuildPackageAndExport inSandbox = do
   pure [rCli, rExportPure, rAutoPack, rSsot]
 
 -- ---------------------------------------------------------------------------
+-- Sandboxed printsrcinfo (srcinfoSandbox) & pure offline source verification
+
+testSrcInfoSandboxAndOfflineVerify :: Bool -> IO [TestResult]
+testSrcInfoSandboxAndOfflineVerify inSandbox = do
+  p <- getProcessID
+  let tmp  = "/tmp/maur-srcinfo-sb-test-" <> show p
+      cfg0 = mkMaurConfig (tmp </> "cfg")
+  createDirectoryIfMissing True tmp
+
+  -- 1. Static Kline.Backend.Verify audit of sandboxedPrintSrcInfoProg
+  let prog = sandboxedPrintSrcInfoProg cfg0 "/tmp/any-pkg"
+      eRep = verifyReport prog
+  rVerify <- assertEq "Kline.Backend.Verify statically verifies srcinfoSandbox (pivot_root, map_root=false, net:none, pid_ns, RO /work)"
+    (Right (True, False, True, True, True, True, False))
+    ( (\s ->
+        ( vsPivotRoot s
+        , vsMapRoot s
+        , Set.member NsNet (vsNamespaces s)
+        , Set.member NsPid (vsNamespaces s)
+        , secNetDenied (vsPeakSec s)
+        , LLPath LLRead "/work" `elem` vsLandlockRules s
+        , any (\r -> case r of LLPath LLReadWrite "/work" -> True; LLPath LLReadWriteExec "/work" -> True; _ -> False) (vsLandlockRules s)
+        )) <$> eRep
+    )
+
+  -- 2. Pure offline verifySrcInfoFiles (valid pass, mismatch fail-closed, missing file fail-closed)
+  let recDir = tmp </> "rec"
+      dlDir  = tmp </> "dl"
+  createDirectoryIfMissing True recDir
+  createDirectoryIfMissing True dlDir
+  writeFile (dlDir </> "app-1.0.tar.gz") "tarball-bytes\n"
+  writeFile (recDir </> "patch.diff") "diff-bytes\n"
+  let hTar   = sha256Hex "tarball-bytes\n"
+      hPatch = sha256Hex "diff-bytes\n"
+      siOkTxt = T.unlines
+        [ "pkgbase = demo"
+        , "\tpkgver = 1.0"
+        , "\tpkgrel = 1"
+        , "\tsource = app-1.0.tar.gz::https://example.org/app-1.0.tar.gz"
+        , "\tsource = patch.diff"
+        , "\tsource = src::git+https://example.org/repo.git#commit=1111111111111111111111111111111111111111"
+        , "\tsha256sums = " <> hTar
+        , "\tsha256sums = " <> hPatch
+        , "\tsha256sums = SKIP"
+        , "pkgname = demo"
+        ]
+      siBadSumTxt = T.replace hTar "0000000000000000000000000000000000000000000000000000000000000000" siOkTxt
+      siMissingTxt = T.replace "app-1.0.tar.gz::" "missing-1.0.tar.gz::" siOkTxt
+  eOk  <- either (pure . Left) (verifySrcInfoFiles "x86_64" recDir dlDir) (parseSrcInfo siOkTxt)
+  eBad <- either (pure . Left) (verifySrcInfoFiles "x86_64" recDir dlDir) (parseSrcInfo siBadSumTxt)
+  eMis <- either (pure . Left) (verifySrcInfoFiles "x86_64" recDir dlDir) (parseSrcInfo siMissingTxt)
+  rOfflineVer <- assertEq "verifySrcInfoFiles passes valid files and fails closed on checksum mismatch or missing file"
+    (Right (), True, True)
+    ( eOk
+    , either ("checksum mismatch" `T.isInfixOf`) (const False) eBad
+    , either ("missing file" `T.isInfixOf`) (const False) eMis
+    )
+
+  -- 3. Live byte-for-byte parity (pure renderSrcInfoFromKbuild == sandboxed makepkg --printsrcinfo)
+  --    AND hostile PKGBUILD containment proof (blocks RO writes, host secret reads, outbound TCP, and path leak)
+  rLiveSb <- skipIfSandboxed inSandbox "live srcinfoSandbox matches pure renderSrcInfoFromKbuild byte-for-byte and contains hostile PKGBUILD (RO /work, no host reads, no net)" $ do
+    let parityDir  = tmp </> "parity"
+        hostileDir = tmp </> "hostile"
+        secretPath = tmp </> "host-secret-canary.txt"
+    createDirectoryIfMissing True parityDir
+    createDirectoryIfMissing True hostileDir
+    writeFile secretPath "TOP_SECRET_CANARY_999"
+    writeFile (parityDir </> "KBUILD.kl") $ unlines
+      [ "meta {"
+      , "  name         = \"parity-pkg\""
+      , "  version      = \"1.2.3\""
+      , "  release      = 1"
+      , "  description  = \"Exact SRCINFO byte parity test\""
+      , "  url          = \"https://example.org/parity\""
+      , "  arch         = [\"x86_64\"]"
+      , "  license      = [\"MIT\"]"
+      , "  depends      = [\"glibc\"]"
+      , "  makedepends  = [\"git\"]"
+      , "  optdepends   = [\"curl: extra\"]"
+      , "  provides     = [\"parity=1.2.3\"]"
+      , "  conflicts    = [\"parity\"]"
+      , "  noextract    = [\"parity-1.2.3.bin\"]"
+      , "  options      = [\"!debug\", \"!strip\"]"
+      , "  sources      = [\"parity-1.2.3.bin::https://example.org/parity-1.2.3.bin\"]"
+      , "  validpgpkeys = [\"0123456789ABCDEF0123456789ABCDEF01234567\"]"
+      , "  sha256sums   = [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]"
+      , "}"
+      , "entry package { run true }"
+      ]
+    (pbParity, siPure) <- exportKbuildFile (parityDir </> "KBUILD.kl") >>= either (error . T.unpack) pure
+    writeFile (parityDir </> "PKGBUILD") (T.unpack pbParity)
+    eSiSb <- runSandboxedPrintSrcInfo cfg0 parityDir
+
+    -- Hostile PKGBUILD attempts write to pkgDir, read of host canary outside /work, and TCP connect
+    writeFile (hostileDir </> "PKGBUILD") $ unlines
+      [ "pkgname=hostile-test"
+      , "pkgver=1.0"
+      , "pkgrel=1"
+      , "arch=('any')"
+      , "_w=blocked; (echo pwn > ./pwned.txt) 2>/dev/null && _w=WRITTEN"
+      , "_r=blocked; _c=$(cat '" <> secretPath <> "' 2>/dev/null || true); [ -n \"$_c\" ] && _r=LEAKED"
+      , "_n=blocked; python3 -c 'import socket; s=socket.socket(); s.settimeout(2); s.connect((\"1.1.1.1\",443))' 2>/dev/null && _n=ONLINE"
+      , "pkgdesc=\"pwd=$PWD write=$_w read=$_r net=$_n\""
+      , "package() { true; }"
+      ]
+    eHostile <- runSandboxedPrintSrcInfo cfg0 hostileDir
+    pwnedExists <- doesFileExist (hostileDir </> "pwned.txt")
+    assertEq "live srcinfoSandbox matches pure renderSrcInfoFromKbuild byte-for-byte and contains hostile PKGBUILD (RO /work, no host reads, no net)"
+      (Right (T.strip siPure), False, Right True)
+      ( T.strip <$> eSiSb
+      , pwnedExists
+      , (\out -> "pkgdesc = pwd=/work write=blocked read=blocked net=blocked" `T.isInfixOf` out) <$> eHostile
+      )
+
+  removeDirectoryRecursive tmp
+  pure [rVerify, rOfflineVer, rLiveSb]
+
+-- ---------------------------------------------------------------------------
 -- Main
 
 main :: IO ()
@@ -4262,12 +4386,13 @@ main = do
     , testCompiledPlanAndStepper inSandbox
     , skipSuiteIfSandboxed inSandbox "Split PKGBUILD & Audit (nested pivot_root/seccomp_unotify)" testMilestone3SplitAndAudit
     , testPhase2TangledIntegration
-    , testPhase3And4SocialAndPublishing
+    , testPhase3And4SocialAndPublishing inSandbox
     , testKlineConstraintIntegration inSandbox
-    , testMultiForgeSync
+    , testMultiForgeSync inSandbox
     , testGithubAndAurInspectParity
-    , testBumpAndNvChecker
+    , testBumpAndNvChecker inSandbox
     , testKbuildPackageAndExport inSandbox
+    , testSrcInfoSandboxAndOfflineVerify inSandbox
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]

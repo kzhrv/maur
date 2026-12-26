@@ -203,7 +203,8 @@ maur bump --check
 
 # 2. Bump atomically (downloads into $XDG_CACHE_HOME/maur/bump/<pkg>/, verifies GitHub
 #    assets[].digest or Tangled CIDv1 SHA-256, updates KBUILD.kl + PKGBUILD + .SRCINFO,
-#    and verifies bash -n, makepkg --verifysource, kline check --bounded, and parity):
+#    and verifies bash -n, pure offline checksums, kline check --bounded, and parity —
+#    zero unsandboxed host `makepkg` calls):
 maur bump
 
 # 3. Inspect diff and test-build inside maur's offline sandbox (reviews Checkpoint 2 .MTREE & SUID alerts):

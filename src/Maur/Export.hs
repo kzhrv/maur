@@ -101,8 +101,8 @@ renderSrcInfoFromKbuild cm = do
         ++ kvList "noextract" noex
         ++ kvList "options" opts
         ++ kvList "backup" backup
-        ++ kvList "validpgpkeys" pgpKeys
         ++ kvList "source" srcs
+        ++ kvList "validpgpkeys" pgpKeys
         ++ kvList "sha256sums" shas
         ++ [ ""
            , "pkgname = " <> name

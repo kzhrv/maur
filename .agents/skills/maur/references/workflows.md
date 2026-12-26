@@ -80,7 +80,7 @@ Before editing or pushing, classify the target repo:
    git commit -m "v<ver>-1" -- KBUILD.kl PKGBUILD .SRCINFO
    maur push --status && maur push
    ```
-   - Remember: `maur bump` stages edits in `/tmp`, downloads into `$XDG_CACHE_HOME/maur/bump/<pkgbase>/`, fails closed on upstream GitHub/Tangled digest mismatch, runs `bash -n`, `makepkg --verifysource` (when non-git), `kline check --bounded`, and dual-recipe parity before touching tracked files.
+   - Remember: `maur bump` stages edits in `/tmp`, downloads into `$XDG_CACHE_HOME/maur/bump/<pkgbase>/`, fails closed on upstream GitHub/Tangled digest mismatch, runs `bash -n`, pure offline checksum verification (zero `makepkg --verifysource`), `kline check --bounded`, and dual-recipe parity before touching tracked files (zero `makepkg` calls on exported `PKGBUILD`s; read-only `srcinfoSandbox` for hand-written `PKGBUILD`s).
 
 ---
 

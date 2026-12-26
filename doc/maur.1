@@ -217,8 +217,25 @@ SHA-256 digests (failing closed on mismatch), resolves peeled commit OIDs for pi
 sources, validates
 .BR "kline check \-\-bounded" ,
 .BR "bash \-n" ,
-.BR "makepkg \-\-verifysource" ,
+pure offline checksum verification (replacing
+.BR "makepkg \-\-verifysource" ),
 and dual-recipe parity.
+When
+.B PKGBUILD
+is generated from
+.B KBUILD.kl ,
+.B maur bump
+runs with zero
+.B makepkg
+invocations; hand-written
+.B PKGBUILD
+metadata queries run inside the strictly offline, read-only
+.B srcinfoSandbox
+.RB ( pivot_root ,
+.BR net:none ,
+RO
+.IR /work ,
+Landlock, seccomp, 15 s timeout).
 .B \-\-check
 reports upstream vs local versions without modifying files;
 .B \-\-dry-run
@@ -254,7 +271,12 @@ serves as the single source of truth for dual Tangled + AUR repositories.
 Validates
 .BR "kline check \-\-bounded" ,
 .BR "bash \-n" ,
-.BR "makepkg \-\-printsrcinfo" ,
+pure Haskell
+.B .SRCINFO
+generation (byte-identical to
+.BR "makepkg \-\-printsrcinfo"
+without executing
+.BR bash ),
 and dual-recipe parity before writing files, and fails closed on low-level
 kernel/sandbox primitives.
 .B \-\-stdout

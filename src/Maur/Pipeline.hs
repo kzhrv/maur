@@ -17,6 +17,8 @@ module Maur.Pipeline
   , stageCheckIn
   , stagePackageIn
   , stagePackIn
+  , sandboxedMakepkgReadProg
+  , sandboxedPrintSrcInfoProg
   , stageInstall
   , stageInstallIn
   , stageInstallFiles
@@ -40,7 +42,7 @@ import Maur.Config (MaurConfig (..), SandboxPolicy (..), pkgCacheDir, renderColo
 import Maur.Kbuild (autoPrepareProg, kbuildAutoPackProg, kbuildStagingPkgDir)
 import Maur.Pacman (pacmanInstallPkgFilesProg, pacmanSyncUpgradeProg)
 import Maur.Recipe (Recipe (..), recipeBaseName, recipeDir, recipeHasEntry, recipeSources, recipeValidPgpKeys)
-import Maur.Sandbox (buildSandbox, fetchSandbox, packageSandbox, prepareSandbox, stageEnvPrefix, tidyPackSandbox)
+import Maur.Sandbox (buildSandbox, fetchSandbox, packageSandbox, prepareSandbox, srcinfoGuestDir, srcinfoSandbox, stageEnvPrefix, tidyPackSandbox)
 import Maur.Source (SourceId (..), githubCloneDir, sanitizeDid, sourceKey, tangledCloneDir)
 import Maur.Tangled (TangledPushToken (..))
 
@@ -289,6 +291,22 @@ stagePackIn cfg pkgBase workDir recipe@(NativeKbuild _ _) =
     prefix (tidyPackSandbox cfg workDir) $
       kbuildAutoPackProg (cfgArch cfg) workDir recipe
 stagePackIn _ _ _ _ = closed (exit 0)
+
+-- | Read-only offline sandboxed execution of a metadata-only @makepkg@ query
+-- (e.g. @--printsrcinfo@ or @--packagelist@) with a 15 s wall-clock kill cap.
+sandboxedMakepkgReadProg :: KlineTerm r => MaurConfig -> FilePath -> [Text] -> Closed r
+sandboxedMakepkgReadProg cfg pkgDir mkArgs =
+  let guestDir = srcinfoGuestDir cfg pkgDir
+  in prefix (srcinfoSandbox cfg pkgDir) $
+       closed $
+         timeoutTail 15000 SigKill $ closed $ do
+           cd (lit (T.pack guestDir))
+           exec (lit (cfgMakepkgBin cfg)) (map (ArgVal . lit) mkArgs)
+
+-- | Strictly offline, read-only sandboxed @makepkg --printsrcinfo@.
+sandboxedPrintSrcInfoProg :: KlineTerm r => MaurConfig -> FilePath -> Closed r
+sandboxedPrintSrcInfoProg cfg pkgDir =
+  sandboxedMakepkgReadProg cfg pkgDir ["--printsrcinfo"]
 
 -- | Stage 5: @install@ — delegate package installation cleanly to @pacman -U@
 -- using @.maur-packagelist@ (or @KBUILD.kl@'s @entry packagelist@ / @makepkg --packagelist@)
