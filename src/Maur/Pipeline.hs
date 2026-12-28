@@ -396,8 +396,24 @@ buildLocalRecipePipeline cfg recipe doInstall =
       hasPkg = case recipe of
         NativeKbuild _ _ -> recipeHasEntry "package" recipe
         _                -> False
+      srcPrepStages = case recipe of
+        NativeKbuild _ m
+          | not (null (recipeSources recipe))
+          , Right _ <- selectEntry (Just "prepare") m ->
+              let isoHome = workDir </> ".home"
+              in [ prefix (stageEnvPrefix cfg "prepare" pkgBase workDir) $
+                     prefix (prepareSandbox cfg workDir) $
+                       closed $ do
+                         fsMkdir (lit (T.pack (isoHome </> ".cache")))
+                         fsMkdir (lit (T.pack (isoHome </> ".config")))
+                         envSet "MAUR_SRCDIR" (lit (T.pack (workDir </> ".kbuild" </> "src")))
+                         cd (lit (T.pack workDir))
+                         liftAbort (autoPrepareProg workDir recipe)
+                 ]
+        _ -> []
       stages =
-        [stagePrepareIn cfg pkgBase workDir mRec | hasPrep]
+        srcPrepStages
+        ++ [stagePrepareIn cfg pkgBase workDir mRec | hasPrep]
         ++ [stageBuildIn cfg pkgBase workDir mRec | hasBuild]
         ++ [stageCheckIn cfg pkgBase workDir mRec | hasCheck]
         ++ [stagePackageIn cfg pkgBase workDir recipe | hasPkg]

@@ -304,7 +304,7 @@ pureVerifyStep cfg pkgBase workDir entries =
     verifyOne (algo, h, fpath) =
       guard $ closed $ do
         fdHeredoc (Fd 0) (lit (h <> "  " <> T.pack fpath <> "\n"))
-        exec (lit (checksumCmd algo)) [ArgVal (lit "-c"), ArgVal (lit "--status"), ArgVal (lit "-")]
+        exec (lit (checksumCmd algo)) [ArgVal (lit "-c"), ArgVal (lit "--quiet"), ArgVal (lit "-")]
 
 pureExtractStep
   :: KlineTerm r
@@ -525,19 +525,15 @@ compileBuildPlan cfg pkgBase workDir mRecipe includeFetch includeInstall = do
                   else []
           pure ([dlStep, verStep, extStep] ++ pSteps)
     Just r@(NativeKbuild _ cm) ->
-      case selectEntry (Just "prepare") cm of
-        Right _ ->
-          pure [mkStep "prepare" "Run KBUILD.kl entry prepare"
-                  (stagePrepareIn cfg pkgBase workDir mRecipe)]
-        Left _
-          | not (null (recipeSources r)) ->
-              let entriesSha256 =
-                    [ (s, [(ChkSha256, h)])
-                    | (s, h) <- zip (recipeSources r) (recipeSha256Sums r ++ repeat "SKIP")
-                    ]
-                  nSrc = length entriesSha256
-              in pure
-                   [ mkStep "download"
+      let srcSteps =
+            if not (null (recipeSources r))
+              then
+                let entriesSha256 =
+                      [ (s, [(ChkSha256, h)])
+                      | (s, h) <- zip (recipeSources r) (recipeSha256Sums r ++ repeat "SKIP")
+                      ]
+                    nSrc = length entriesSha256
+                in [ mkStep "download"
                        ("Download " <> T.pack (show nSrc) <> " KBUILD.kl source(s)")
                        (pureDownloadStep cfg pkgBase workDir entriesSha256)
                    , mkStep "verify"
@@ -547,7 +543,15 @@ compileBuildPlan cfg pkgBase workDir mRecipe includeFetch includeInstall = do
                        "Extract verified sources into .kbuild/src (offline)"
                        (pureExtractStep cfg pkgBase workDir (workDir </> ".kbuild" </> "src") (recipeNoExtract r) entriesSha256)
                    ]
-          | otherwise -> pure []
+              else []
+          prepSteps =
+            case selectEntry (Just "prepare") cm of
+              Right _ ->
+                [ mkStep "prepare" "Run KBUILD.kl entry prepare"
+                    (stagePrepareIn cfg pkgBase workDir mRecipe)
+                ]
+              Left _ -> []
+      in pure (srcSteps ++ prepSteps)
     _ ->
       pure [mkStep "prepare" "Prepare sources via makepkg --nobuild"
               (stagePrepareIn cfg pkgBase workDir mRecipe)]

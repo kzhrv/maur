@@ -558,6 +558,7 @@ mountSharedCacheAt newRoot workDir isOfflineBuild sc = do
     then mountBindRo (lit (T.pack (scHostPath sc))) (lit (T.pack guestInR))
     else mountBindRw (lit (T.pack (scHostPath sc))) (lit (T.pack guestInR))
   envSet (scEnvVar sc) (lit (T.pack guest))
+  whenPrefix (scName sc == "ccache") (ccacheEnvPrefix workDir)
 
 mountSharedCacheDirect :: KlineOpen r => FilePath -> Bool -> SharedCache -> Prefix r
 mountSharedCacheDirect workDir isOfflineBuild sc = do
@@ -567,6 +568,15 @@ mountSharedCacheDirect workDir isOfflineBuild sc = do
     then mountBindRo (lit (T.pack (scHostPath sc))) (lit (T.pack guest))
     else mountBindRw (lit (T.pack (scHostPath sc))) (lit (T.pack guest))
   envSet (scEnvVar sc) (lit (T.pack guest))
+  whenPrefix (scName sc == "ccache") (ccacheEnvPrefix workDir)
+
+ccacheEnvPrefix :: KlineOpen r => FilePath -> Prefix r
+ccacheEnvPrefix workDir = do
+  oldPath <- envGetOr "PATH" (lit "/usr/local/sbin:/usr/local/bin:/usr/bin")
+  envSet "PATH"              (concatVals [lit "/usr/lib/ccache/bin:", oldPath])
+  envSet "CCACHE_BASEDIR"    (lit (T.pack workDir))
+  envSet "CCACHE_NOHASHDIR"  (lit "1")
+  envSet "CCACHE_SLOPPINESS" (lit "pch_defines,time_macros,include_file_mtime,include_file_ctime")
 
 isUnderTmp :: FilePath -> Bool
 isUnderTmp p =

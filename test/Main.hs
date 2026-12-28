@@ -1351,6 +1351,10 @@ testP2Hardening inSandbox = do
         && T.isInfixOf ("ns.bind_rw " <> T.pack ccHost) buildPlan
         && T.isInfixOf ("ns.bind_ro " <> T.pack goHost) buildPlan
         && T.isInfixOf "env.set CCACHE_DIR" buildPlan
+        && T.isInfixOf "env.set CCACHE_BASEDIR" buildPlan
+        && T.isInfixOf "env.set CCACHE_NOHASHDIR 1" buildPlan
+        && T.isInfixOf "env.set CCACHE_SLOPPINESS 'pch_defines,time_macros,include_file_mtime,include_file_ctime'" buildPlan
+        && T.isInfixOf "/usr/lib/ccache/bin:" buildPlan
         && T.isInfixOf "env.set GOMODCACHE" buildPlan
     )
     (T.unpack buildPlan)
@@ -1388,7 +1392,8 @@ testP2Hardening inSandbox = do
                 [ "MOD=$(cat \"$GOMODCACHE/mod.txt\") ;"
                 , "if echo tamper > \"$GOMODCACHE/nope.txt\" 2>/dev/null; then GO_RO=LEAK; else GO_RO=EROFS; fi ;"
                 , "printf cached-obj > \"$CCACHE_DIR/obj.o\" ;"
-                , "printf '%s|%s' \"$MOD\" \"$GO_RO\" > '" <> T.pack outFile <> "'"
+                , "case \"$PATH\" in /usr/lib/ccache/bin:*) CC_PATH=ok ;; *) CC_PATH=bad ;; esac ;"
+                , "printf '%s|%s|%s|%s|%s' \"$MOD\" \"$GO_RO\" \"$CC_PATH\" \"$CCACHE_NOHASHDIR\" \"$CCACHE_BASEDIR\" > '" <> T.pack outFile <> "'"
                 ])
             ]
     hFlush stdout
@@ -1403,8 +1408,8 @@ testP2Hardening inSandbox = do
           _                             -> 111
     gotOut <- if liveCode == 0 then readFile outFile else pure ""
     ccObj  <- if liveCode == 0 then readFile (ccHost </> "obj.o") else pure ""
-    assertEq "live Linux sandbox: gomodcache bind_ro enforces EROFS while ccache bind_rw writes through"
-      (0, "cached-go-module|EROFS", "cached-obj")
+    assertEq "live Linux sandbox: gomodcache bind_ro enforces EROFS while ccache bind_rw writes through with PATH/env wiring"
+      (0, "cached-go-module|EROFS|ok|1|" <> workDir, "cached-obj")
       (liveCode, gotOut, ccObj)
 
   removeDirectoryRecursive tmp
@@ -1480,7 +1485,7 @@ testP3KbuildAndCompletions = do
   rAutoPrep <- assertTrue "autoPrepareProg generates curl + sealed memfd sha256sum + bsdtar extract (respecting noextract)"
     ( T.isInfixOf "exec curl -fsSL" autoPrepPlan
         && T.isInfixOf "fd.heredoc 0" autoPrepPlan
-        && T.isInfixOf "exec sha256sum -c --status -" autoPrepPlan
+        && T.isInfixOf "exec sha256sum -c --quiet -" autoPrepPlan
         && T.isInfixOf "decl-1.0.0.tar.gz" autoPrepPlan
         && not (T.isInfixOf "-xf " (snd (T.breakOn "raw.zip" autoPrepPlan)))
     )
@@ -2340,7 +2345,7 @@ testCompiledPlanAndStepper inSandbox = do
   selfRec <- loadRecipeDir "." >>= either (error . T.unpack) pure
   selfPlan <- compileBuildPlan (mkMaurConfig tmp) "maur" "." (Just selfRec) False False
   let selfOk = either (const False) (const True) (validateCompiledPlan selfPlan)
-                 && map bsName (cbpSteps selfPlan) == ["prepare", "build", "check"]
+                 && map bsName (cbpSteps selfPlan) == ["download", "verify", "extract", "prepare", "build", "check"]
                  && null (diffCompiledPlans (Just (cbpPlanKl selfPlan)) selfPlan)
 
   rCompile <- assertEq "compileBuildPlan lowers PKGBUILD (with prepare, zero makepkg/fakeroot) and KBUILD.kl into kline-verified plan.kl"
@@ -4459,6 +4464,102 @@ testSrcInfoSandboxAndOfflineVerify inSandbox = do
   removeDirectoryRecursive tmp
   pure [rVerify, rOfflineVer, rLiveSb]
 
+testSourcesWithPrepareAndVerifyDiag :: Bool -> IO [TestResult]
+testSourcesWithPrepareAndVerifyDiag inSandbox = do
+  p <- getProcessID
+  let tmp    = "/tmp/maur-src-prep-" <> show p
+      pkgDir = tmp </> "src-prep-demo"
+      badDir = tmp </> "bad-verify-demo"
+      cfg0   = (mkMaurConfig tmp) { cfgSkipReview = True }
+  createDirectoryIfMissing True pkgDir
+  createDirectoryIfMissing True badDir
+
+  let payloadBs = BS8.pack "original-line\n"
+      payloadSha = sha256Hex payloadBs
+  BS.writeFile (pkgDir </> "input.txt") payloadBs
+  writeFile (pkgDir </> "KBUILD.kl") $ unlines
+    [ "meta {"
+    , "  name        = \"src-prep-demo\""
+    , "  version     = \"1.0.0\""
+    , "  release     = 1"
+    , "  description = \"Test KBUILD sources + entry prepare composition\""
+    , "  arch        = [\"any\"]"
+    , "  sources     = [\"input.txt\"]"
+    , "  sha256sums  = [\"" <> T.unpack payloadSha <> "\"]"
+    , "}"
+    , "entry prepare {"
+    , "  let { SRCDIR = env.get MAUR_SRCDIR default=\".kbuild/src\" }"
+    , "  run sed -i \"s/original-line/patched-in-prepare/\" \"$SRCDIR/input.txt\""
+    , "}"
+    , "entry build {"
+    , "  let { SRCDIR = env.get MAUR_SRCDIR default=\".kbuild/src\" }"
+    , "  run grep -qx \"patched-in-prepare\" \"$SRCDIR/input.txt\""
+    , "}"
+    , "entry package {"
+    , "  let { SRCDIR = env.get MAUR_SRCDIR default=\".kbuild/src\"; PKGDIR = env.get MAUR_PKGDIR }"
+    , "  run install -Dm644 \"$SRCDIR/input.txt\" \"$PKGDIR/usr/share/src-prep-demo/out.txt\""
+    , "}"
+    ]
+
+  rec <- either (error . T.unpack) id <$> loadRecipeDir pkgDir
+  compiled <- compileBuildPlan cfg0 "src-prep-demo" pkgDir (Just rec) False False
+  let stepNames = map bsName (cbpSteps compiled)
+  rPlanSteps <- assertEq "KBUILD.kl with both meta.sources and entry prepare composes download->verify->extract->prepare->build->package->pack"
+    ( ["download", "verify", "extract", "prepare", "build", "package", "pack"]
+    , True
+    )
+    ( stepNames
+    , T.isInfixOf "exec sha256sum -c --quiet -" (cbpPlanKl compiled)
+    )
+
+  BS.writeFile (badDir </> "bad.txt") (BS8.pack "tampered\n")
+  writeFile (badDir </> "KBUILD.kl") $ unlines
+    [ "meta {"
+    , "  name        = \"bad-verify-demo\""
+    , "  version     = \"1.0.0\""
+    , "  release     = 1"
+    , "  arch        = [\"any\"]"
+    , "  sources     = [\"bad.txt\"]"
+    , "  sha256sums  = [\"0000000000000000000000000000000000000000000000000000000000000000\"]"
+    , "}"
+    , "entry package { run true }"
+    ]
+
+  rLive <- skipIfSandboxed inSandbox "live KBUILD sources+prepare build patches extracted source and bad verify prints FAILED filename" $ do
+    maurBin <- findMaurBin
+    hasBin  <- doesFileExist maurBin
+    if not hasBin
+      then pure (Fail "live KBUILD sources+prepare" ("cannot locate built maur binary: " <> maurBin))
+      else do
+        let runMaur dir args = do
+              baseEnv <- getEnvironment
+              let cleanEnv = filter (\(k, _) -> k `notElem` ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"]) baseEnv
+                  env' = [ ("XDG_CONFIG_HOME", tmp </> "xdg-cfg")
+                         , ("XDG_CACHE_HOME",  tmp </> "xdg-cache")
+                         , ("XDG_STATE_HOME",  tmp </> "xdg-state")
+                         ] ++ cleanEnv
+              readCreateProcessWithExitCode ((proc maurBin args) { cwd = Just dir, env = Just env' }) ""
+        (ecOk, _, _) <- runMaur pkgDir ["build", "--skip-review", "."]
+        let outPkg = pkgDir </> "src-prep-demo-1.0.0-1-any.pkg.tar.zst"
+        pkgExists <- doesFileExist outPkg
+        (_, outTxt, _) <- if pkgExists
+          then readProcessWithExitCode "bsdtar" ["-xOf", outPkg, "usr/share/src-prep-demo/out.txt"] ""
+          else pure (ExitFailure 1, "", "")
+        (ecBad, outBad, errBad) <- runMaur badDir ["build", "--skip-review", "."]
+        let badCombined = T.pack (outBad <> errBad)
+        assertEq "live KBUILD sources+prepare build patches extracted source and bad verify prints FAILED filename"
+          (ExitSuccess, True, "patched-in-prepare", True, True)
+          ( ecOk
+          , pkgExists
+          , T.strip (T.pack outTxt)
+          , ecBad /= ExitSuccess
+          , ("bad.txt: FAILED" `T.isInfixOf` badCombined)
+              && ("did NOT match" `T.isInfixOf` badCombined)
+          )
+
+  removeDirectoryRecursive tmp
+  pure [rPlanSteps, rLive]
+
 -- ---------------------------------------------------------------------------
 -- Main
 
@@ -4491,6 +4592,7 @@ main = do
     , testBumpAndNvChecker inSandbox
     , testKbuildPackageAndExport inSandbox
     , testSrcInfoSandboxAndOfflineVerify inSandbox
+    , testSourcesWithPrepareAndVerifyDiag inSandbox
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]

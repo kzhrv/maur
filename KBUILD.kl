@@ -1,6 +1,9 @@
-# Native two-stage KBUILD.kl recipe for maur:
-#   1. `entry prepare` (prepareSandbox): fetches pinned kzhrv.tngl.sh/kline from Tangled.
-#   2. `entry build`   (offline buildSandbox): compiles kline + maur offline and
+# Native multi-stage KBUILD.kl recipe for maur:
+#   1. `download` -> `verify` -> `extract`: fetches pinned kzhrv.tngl.sh/kline
+#      from Tangled into `.kbuild/src/kline`.
+#   2. `entry prepare` (prepareSandbox): writes offline `.kbuild/cabal.project`
+#      and `.kbuild/cabal.config`.
+#   3. `entry build`   (offline buildSandbox): compiles kline + maur offline and
 #      packs a root-owned Arch .pkg.tar.zst via bsdtar --uid 0 --gid 0 + zstd.
 #
 # Usage:
@@ -32,28 +35,15 @@ meta {
 
 entry prepare {
   let {
-    WORK  = env.get MAUR_WORKDIR default="."
-    REPO  = meta.get kline_repo
-    REV   = meta.get kline_rev
-    KDIR  = "$WORK/.kbuild/kline"
+    WORK = env.get MAUR_WORKDIR default="."
   }
 
   fs.mkdir "$WORK/.kbuild"
 
-  if fs.is_dir "$KDIR/.git" {
-    fs.cd $KDIR
-    run git fetch --quiet origin
-    git checkout --quiet $REV
-  } else {
-    run git clone --quiet $REPO $KDIR
-    fs.cd $KDIR
-    git checkout --quiet $REV
-  }
-
   fs.write "$WORK/.kbuild/cabal.project" """
 packages:
   .
-  .kbuild/kline
+  .kbuild/src/kline
 """ atomic=true
 
   fs.write "$WORK/.kbuild/cabal.config" "active-repositories: :none\n" atomic=true

@@ -147,7 +147,7 @@ autoPrepareProg workDir recipe =
       | otherwise =
           guard $ closed $ do
             fdHeredoc (Fd 0) (concatVals [lit sha, lit "  ", pathVal, lit "\n"])
-            exec (lit "sha256sum") [ArgVal (lit "-c"), ArgVal (lit "--status"), ArgVal (lit "-")]
+            exec (lit "sha256sum") [ArgVal (lit "-c"), ArgVal (lit "--quiet"), ArgVal (lit "-")]
 
     checkoutGitRef GitHead        = exit 0
     checkoutGitRef (GitCommit c)  = exec (lit "git") [ArgVal (lit "checkout"), ArgVal (lit "--quiet"), ArgVal (lit c)]
