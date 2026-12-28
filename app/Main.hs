@@ -779,7 +779,8 @@ executeAurPlan cfg plan keepExplicit vcsMap doInstall = do
       let base    = aurPkgBase pkg
           workDir = pkgCacheDir cfg base
           wanted  = Map.findWithDefault (Set.singleton (aurName pkg)) base (bpWantedByBase plan)
-          asDeps  = not (Set.member (aurName pkg) keepExplicit || Set.member base keepExplicit)
+          asDeps  = Set.null (Set.intersection wanted keepExplicit)
+                      && not (Set.member (aurName pkg) keepExplicit || Set.member base keepExplicit)
       TIO.putStrLn ("==> Building AUR package: " <> base <> " (" <> aurVersion pkg <> ")")
       TIO.putStrLn ("  -> Workdir ($WORKDIR): " <> T.pack workDir)
       when (cfgCleanBuild cfg) $ do
@@ -1421,12 +1422,16 @@ resolveUnifiedDepEnv cfg scope initialMetas installed repoSet bindings =
   let srcs = effectiveSources scope cfg
       env0 = emptyUnifiedDepEnv
         { udeMetaMap   = Map.fromList [(nm, m) | m <- initialMetas, nm <- nub (pmName m : pmSplitNames m)]
-        , udeBySource  = Map.fromList [(pmSource m, m) | m <- initialMetas]
+        , udeBySource  = Map.fromListWith pickMetaRep [(pmSource m, m) | m <- initialMetas]
         , udeInstalled = installed
         , udeRepoNames = repoSet
         }
   in go srcs env0 Set.empty initialMetas
   where
+    pickMetaRep a b
+      | pmName a == pmPkgBase a = a
+      | pmName b == pmPkgBase b = b
+      | otherwise               = a
     go _ env _ [] = pure (Right env)
     go srcs env queried newMetas = do
       let rawDeps = nub
@@ -1465,7 +1470,7 @@ resolveUnifiedDepEnv cfg scope initialMetas installed repoSet bindings =
                   let queried' = Set.union queried (Set.fromList (map depName thirdPartyDeps))
                       env' = env
                         { udeMetaMap       = foldl' (\m pm -> foldl' (\m2 n -> Map.insert n pm m2) m (nub (pmName pm : pmSplitNames pm))) (udeMetaMap env) foundMetas
-                        , udeBySource      = foldl' (\m pm -> Map.insert (pmSource pm) pm m) (udeBySource env) foundMetas
+                        , udeBySource      = foldl' (\m pm -> Map.insertWith (\new old -> pickMetaRep old new) (pmSource pm) pm m) (udeBySource env) foundMetas
                         , udeSatisfiedDeps = Set.union (udeSatisfiedDeps env) newlySat
                         , udeRepoProviders = Map.union repoProvs (udeRepoProviders env)
                         }
@@ -1632,7 +1637,8 @@ executeUnifiedPlan cfg plan keepExplicit vcsMap doInstall bindings opOverrides =
           sKey    = sourceKey src
           workDir = sourceWorkDir (cfgCacheDir cfg) src
           wanted  = Map.findWithDefault (Set.singleton (pmName meta)) src (ubpWantedBySource plan)
-          asDeps  = not (Set.member (pmName meta) keepExplicit || Set.member (pmPkgBase meta) keepExplicit)
+          asDeps  = Set.null (Set.intersection wanted keepExplicit)
+                      && not (Set.member (pmName meta) keepExplicit || Set.member (pmPkgBase meta) keepExplicit)
       TIO.putStrLn ("==> Building " <> renderSourceId src <> " (" <> pmVersion meta <> ")")
       TIO.putStrLn ("  -> Workdir ($WORKDIR): " <> T.pack workDir)
       when (cfgCleanBuild cfg) $ do
@@ -1991,7 +1997,7 @@ runUpgrade cfg0 uo = do
         let tMetas = map (\(_, _, pm, _) -> pm) tangledUpdates
             gMetas = map (\(_, _, pm, _, _) -> pm) githubUpdates
             initMetas = tMetas ++ gMetas ++ aurMetas
-            initTargets = map (Left . pmSource) initMetas
+            initTargets = map (Left . pmSource) (tMetas ++ gMetas) ++ map (Right . pmName) aurMetas
             driftOps = Map.fromList [(pmSource pm, "provenance_drift") | (_, _, pm, _, True) <- githubUpdates]
         uEnv <- resolveUnifiedDepEnv cfg scope initMetas installedSet repoSet bindings >>= either die pure
         uPlan <- case planUnifiedBuildOrder (cfgRunCheck cfg) initTargets uEnv of
@@ -2812,7 +2818,7 @@ resolveRequestedTargets cfg fl _scope srcs bindings = go [] [] Map.empty
             case pkgs of
               (p : _) ->
                 let pm = aurPkgToMeta cfg p
-                in go (pm : metas) (Left (pmSource pm) : tgts) ops rest
+                in go (pm : metas) (Right (pmName pm) : tgts) ops rest
               [] -> die ("AUR package not found: " <> nm)
           RefBare nm ->
             -- 1. Check explicit config.kl providers
@@ -2845,7 +2851,7 @@ resolveRequestedTargets cfg fl _scope srcs bindings = go [] [] Map.empty
                           _             -> Nothing
                       else pure Nothing
                     case mAur of
-                      Just pm -> go (pm : metas) (Left (pmSource pm) : tgts) ops rest
+                      Just pm -> go (pm : metas) (Right (pmName pm) : tgts) ops rest
                       Nothing ->
                         -- 4. Check Tangled (if enabled, always surfacing provenance for approval!)
                         if "tangled" `elem` srcs

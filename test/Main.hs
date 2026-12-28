@@ -540,7 +540,105 @@ testGraph = do
     Left (MissingPkg "ghost") -> pure (Pass "planBuildOrder reports missing packages")
     other                     -> pure (Fail "missing pkg" (show other))
 
-  pure [rTopo, rCycle, rMissing]
+  -- Intra-pkgbase versioned sibling dep (e.g. postgresql17 -> postgresql17-libs>=17.12),
+  -- sibling's own external AUR + repo deps, mutual intra-base deps, late sibling ordering,
+  -- and true cross-pkgbase cycles via split siblings.
+  let pgEnv = emptyDepEnv
+        { deAurMap = Map.fromList
+            [ ("postgresql17",      (mkAur "postgresql17"      ["postgresql17-libs>=17.12", "zlib"] []) { aurPkgBase = "postgresql17" })
+            , ("postgresql17-docs", (mkAur "postgresql17-docs" ["docbook-xsl"] []) { aurPkgBase = "postgresql17" })
+            , ("postgresql17-libs", (mkAur "postgresql17-libs" ["icu", "pg-helper"] []) { aurPkgBase = "postgresql17" })
+            , ("pg-helper",          mkAur "pg-helper"         [] [])
+            , ("mut-a",             (mkAur "mut-a"             ["mut-b"] []) { aurPkgBase = "mut" })
+            , ("mut-b",             (mkAur "mut-b"             ["mut-a"] []) { aurPkgBase = "mut" })
+            , ("late-a",            (mkAur "late-a"            [] []) { aurPkgBase = "late" })
+            , ("late-b",            (mkAur "late-b"            ["late-helper"] []) { aurPkgBase = "late" })
+            , ("late-helper",        mkAur "late-helper"       [] [])
+            , ("consumer",           mkAur "consumer"          ["late-b"] [])
+            ]
+        , deRepoNames = Set.fromList ["zlib", "icu", "docbook-xsl"]
+        }
+  rSplitSelf <- case planBuildOrder False ["postgresql17", "postgresql17-docs", "postgresql17-libs"] pgEnv of
+    Left err -> pure (Fail "split intra-pkgbase sibling dep" (show err))
+    Right bp ->
+      assertEq "planBuildOrder handles intra-pkgbase versioned sibling deps and sibling external deps"
+        ( ["icu", "zlib", "docbook-xsl"]
+        , [("pg-helper", "pg-helper"), ("postgresql17", "postgresql17")]
+        , Just (Set.fromList ["postgresql17", "postgresql17-docs", "postgresql17-libs"])
+        )
+        ( bpRepoDeps bp
+        , [(aurPkgBase p, aurName p) | p <- bpAurOrder bp]
+        , Map.lookup "postgresql17" (bpWantedByBase bp)
+        )
+
+  rSplitSingle <- case planBuildOrder False ["postgresql17"] pgEnv of
+    Left err -> pure (Fail "split single target pulls sibling" (show err))
+    Right bp ->
+      assertEq "planBuildOrder single split target pulls required sibling into wanted & orders its deps first"
+        ( ["pg-helper", "postgresql17"]
+        , Just (Set.fromList ["postgresql17", "postgresql17-libs"])
+        )
+        ( map aurPkgBase (bpAurOrder bp)
+        , Map.lookup "postgresql17" (bpWantedByBase bp)
+        )
+
+  rSplitMutual <- case planBuildOrder False ["mut-a"] pgEnv of
+    Left err -> pure (Fail "split mutual intra-pkgbase dep" (show err))
+    Right bp ->
+      assertEq "planBuildOrder handles mutual intra-pkgbase sibling deps without false cycle"
+        ( ["mut"]
+        , Just (Set.fromList ["mut-a", "mut-b"])
+        )
+        ( map aurPkgBase (bpAurOrder bp)
+        , Map.lookup "mut" (bpWantedByBase bp)
+        )
+
+  rSplitLate <- case planBuildOrder False ["late-a", "consumer"] pgEnv of
+    Left err -> pure (Fail "split late sibling ordering" (show err))
+    Right bp ->
+      assertEq "planBuildOrder orders external deps of late-discovered split siblings before pkgbase"
+        ( ["late-helper", "late", "consumer"]
+        , Just (Set.fromList ["late-a", "late-b"])
+        )
+        ( map aurPkgBase (bpAurOrder bp)
+        , Map.lookup "late" (bpWantedByBase bp)
+        )
+
+  let splitCrossCycEnv = emptyDepEnv
+        { deAurMap = Map.fromList
+            [ ("x-a", (mkAur "x-a" ["y"] []) { aurPkgBase = "x" })
+            , ("x-b", (mkAur "x-b" []    []) { aurPkgBase = "x" })
+            , ("y",    mkAur "y"   ["x-b"] [])
+            ]
+        }
+  rSplitCrossCyc <- assertEq "planBuildOrder still detects cross-pkgbase cycle through split siblings in traversal order"
+    (Left (DepCycle ["x", "y", "x"]))
+    (planBuildOrder False ["x-a"] splitCrossCycEnv)
+
+  let cfgU = mkMaurConfig "/tmp/maur-graph-u"
+      uPgMain = aurPkgToMeta cfgU ((mkAur "postgresql17"      ["postgresql17-libs>=17.12"] []) { aurPkgBase = "postgresql17" })
+      uPgDocs = aurPkgToMeta cfgU ((mkAur "postgresql17-docs" ["docbook-xsl"] [])              { aurPkgBase = "postgresql17" })
+      uPgLibs = aurPkgToMeta cfgU ((mkAur "postgresql17-libs" ["pg-helper"] [])                { aurPkgBase = "postgresql17" })
+      uPgHelp = aurPkgToMeta cfgU (mkAur  "pg-helper"         [] [])
+      uPgEnv  = emptyUnifiedDepEnv
+        { udeMetaMap   = Map.fromList [("postgresql17", uPgMain), ("postgresql17-docs", uPgDocs), ("postgresql17-libs", uPgLibs), ("pg-helper", uPgHelp)]
+        , udeBySource  = Map.fromList [(AurSource "postgresql17", uPgMain), (AurSource "pg-helper", uPgHelp)]
+        , udeRepoNames = Set.singleton "docbook-xsl"
+        }
+  rUnifiedSplit <- case planUnifiedBuildOrder False [Right "postgresql17", Right "postgresql17-docs", Right "postgresql17-libs"] uPgEnv of
+    Left err -> pure (Fail "unified split intra-source dep" (show err))
+    Right ubp ->
+      assertEq "planUnifiedBuildOrder handles intra-SourceId split sibling deps and all split wanted pkgnames"
+        ( ["docbook-xsl"]
+        , [(AurSource "pg-helper", "pg-helper"), (AurSource "postgresql17", "postgresql17")]
+        , Just (Set.fromList ["postgresql17", "postgresql17-docs", "postgresql17-libs"])
+        )
+        ( ubpRepoDeps ubp
+        , [(pmSource p, pmName p) | p <- ubpOrder ubp]
+        , Map.lookup (AurSource "postgresql17") (ubpWantedBySource ubp)
+        )
+
+  pure [rTopo, rCycle, rMissing, rSplitSelf, rSplitSingle, rSplitMutual, rSplitLate, rSplitCrossCyc, rUnifiedSplit]
 
 -- ---------------------------------------------------------------------------
 -- 4. Pipeline Plan, Sim, and integrated entry review tests

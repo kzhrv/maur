@@ -90,8 +90,12 @@ planBuildOrder
   -> Either PlanError BuildPlan
 planBuildOrder includeCheck targets env = do
   let aurMap = deAurMap env
-      -- Index pkgbase -> representative AurPkg; also keep full aurMap for split pkgnames
-      pkgByBase = Map.fromList [(aurPkgBase p, p) | p <- Map.elems aurMap]
+      -- Index pkgbase -> representative AurPkg (preferring pkgname == pkgbase)
+      pkgByBase = Map.fromListWith pickAurRep [(aurPkgBase p, p) | p <- Map.elems aurMap]
+      pickAurRep a b
+        | aurName a == aurPkgBase a = a
+        | aurName b == aurPkgBase b = b
+        | otherwise                 = a
       -- Index virtual provides (stripping any =ver suffix!) -> best AurPkg by votes
       provideMap = Map.fromList
         [ (depName (parseDepSpec pr), p)
@@ -125,44 +129,63 @@ planBuildOrder includeCheck targets env = do
              || Set.member nm (deSatisfiedDeps env)
              || (depConstraint d == Nothing && Set.member nm (deInstalled env))
 
-  -- State: (visitedBases, repoDeps, orderedBases, wantedByBase)
-  let recordWanted base pkgNm wanted =
+      recordWanted base pkgNm wanted =
         Map.insertWith Set.union base (Set.singleton pkgNm) wanted
 
-      visitTarget st@(vis, repos, bases, wanted) nm = case lookupAur nm of
+      -- Closure over individual split pkgnames: collects all wanted siblings,
+      -- official repo deps, and inter-pkgbase edges (intra-pkgbase sibling deps
+      -- are built and installed together, so they do not form a build cycle).
+      collectTarget st@(seen, wanted, edges, repos, tBases) nm = case lookupAur nm of
         Just pkg ->
-          let wanted' = recordWanted (aurPkgBase pkg) (aurName pkg) wanted
-          in visitPkg Set.empty (vis, repos, bases, wanted') pkg
+          let base    = aurPkgBase pkg
+              wanted' = recordWanted base (aurName pkg) wanted
+          in collectPkg (seen, wanted', edges, repos, tBases ++ [base]) pkg
         Nothing -> case lookupRepoSpec (parseDepSpec nm) of
-          Just repoPkg -> Right (vis, repos ++ [repoPkg], bases, wanted)
+          Just repoPkg -> Right (seen, wanted, edges, repos ++ [repoPkg], tBases)
           Nothing
             | Set.member nm (deInstalled env) -> Right st
             | otherwise -> Left (MissingPkg nm)
 
-      visitPkg stack (vis, repos, bases, wanted) pkg =
-        let base = aurPkgBase pkg
-        in if Set.member base stack
-             then Left (DepCycle (Set.toList stack ++ [base]))
-             else if Set.member base vis
-               then Right (vis, repos, bases, wanted)
-               else do
-                 let stack' = Set.insert base stack
-                 (vis', repos', bases', wanted') <- goDeps stack' (vis, repos, bases, wanted) (depsOf pkg)
-                 Right (Set.insert base vis', repos', bases' ++ [base], wanted')
+      collectPkg st@(seen, wanted, edges, repos, tBases) pkg
+        | Set.member (aurName pkg) seen = Right st
+        | otherwise =
+            let base  = aurPkgBase pkg
+                seen' = Set.insert (aurName pkg) seen
+            in collectDeps base (seen', wanted, edges, repos, tBases) (depsOf pkg)
 
-      goDeps _ st [] = Right st
-      goDeps stack st@(vis, repos, bases, wanted) (d : ds)
-        | isSatisfied d = goDeps stack st ds
+      collectDeps _ st [] = Right st
+      collectDeps curBase st@(seen, wanted, edges, repos, tBases) (d : ds)
+        | isSatisfied d = collectDeps curBase st ds
         | Just repoPkg <- lookupRepoSpec d =
-            goDeps stack (vis, repos ++ [repoPkg], bases, wanted) ds
+            collectDeps curBase (seen, wanted, edges, repos ++ [repoPkg], tBases) ds
         | otherwise = case lookupAur (depName d) of
             Just depPkg -> do
-              let wanted' = recordWanted (aurPkgBase depPkg) (aurName depPkg) wanted
-              st' <- visitPkg stack (vis, repos, bases, wanted') depPkg
-              goDeps stack st' ds
+              let depBase = aurPkgBase depPkg
+                  wanted' = recordWanted depBase (aurName depPkg) wanted
+                  edges'  = if depBase == curBase
+                              then edges
+                              else Map.insertWith (++) curBase [depBase] edges
+              st' <- collectPkg (seen, wanted', edges', repos, tBases) depPkg
+              collectDeps curBase st' ds
             Nothing -> Left (MissingPkg (renderDepSpec d))
 
-  (_, rawRepos, orderedBases, wantedByBase) <- foldM' visitTarget (Set.empty, [], [], Map.empty) targets
+      -- Topological sort & cross-pkgbase cycle detection on the condensed graph
+      visitBase edges stackSet stackOrd (vis, ordered) base
+        | Set.member base stackSet =
+            let cycStart = dropWhile (/= base) (reverse stackOrd)
+            in Left (DepCycle (cycStart ++ [base]))
+        | Set.member base vis = Right (vis, ordered)
+        | otherwise = do
+            let stackSet' = Set.insert base stackSet
+                stackOrd' = base : stackOrd
+                deps      = nub (reverse (Map.findWithDefault [] base edges))
+            (vis', ordered') <- foldM' (visitBase edges stackSet' stackOrd') (vis, ordered) deps
+            Right (Set.insert base vis', ordered' ++ [base])
+
+  (_, wantedByBase, baseEdges, rawRepos, targetBases) <-
+    foldM' collectTarget (Set.empty, Map.empty, Map.empty, [], []) targets
+  (_, orderedBases) <-
+    foldM' (visitBase baseEdges Set.empty []) (Set.empty, []) (nub targetBases)
   let aurPkgs = [p | b <- nub orderedBases, Just p <- [Map.lookup b pkgByBase]]
   Right BuildPlan
     { bpRepoDeps     = nub rawRepos
@@ -478,7 +501,18 @@ planUnifiedBuildOrder
   -> Either PlanError UnifiedBuildPlan
 planUnifiedBuildOrder includeCheck targets env = do
   let metaByName = udeMetaMap env
-      bySource   = Map.union (udeBySource env) (Map.fromList [(pmSource p, p) | p <- Map.elems metaByName])
+      pickMetaRep a b
+        | pmName a == pmPkgBase a = a
+        | pmName b == pmPkgBase b = b
+        | otherwise               = a
+      bySource   = Map.unionWith pickMetaRep
+        (udeBySource env)
+        (Map.fromListWith pickMetaRep [(pmSource p, p) | p <- Map.elems metaByName])
+      metasForSource src =
+        let fromMap = [p | p <- Map.elems metaByName, pmSource p == src]
+        in if not (null fromMap)
+             then fromMap
+             else maybe [] (: []) (Map.lookup src bySource)
       provideMap = Map.fromList
         [ (depName (parseDepSpec pr), p)
         | p <- sortBy (comparing pmVotes) (Map.elems metaByName)
@@ -514,47 +548,68 @@ planUnifiedBuildOrder includeCheck targets env = do
       recordWanted src pkgNm wanted =
         Map.insertWith Set.union src (Set.singleton pkgNm) wanted
 
-      visitTarget (vis, repos, srcs, wanted) (Left src) =
-        case Map.lookup src bySource of
-          Just pkg ->
-            let wanted' = foldl' (\w n -> recordWanted src n w) wanted (if null (pmSplitNames pkg) then [pmName pkg] else pmSplitNames pkg)
-            in visitPkg Set.empty (vis, repos, srcs, wanted') pkg
-          Nothing -> Left (MissingPkg (renderSourceId src))
-      visitTarget st@(vis, repos, srcs, wanted) (Right nm) =
+      collectTarget (seen, wanted, edges, repos, tSrcs) (Left src) =
+        case metasForSource src of
+          [] -> Left (MissingPkg (renderSourceId src))
+          pkgs ->
+            let wanted' = foldl'
+                  (\w pkg -> foldl' (\w2 n -> recordWanted src n w2) w (if null (pmSplitNames pkg) then [pmName pkg] else pmSplitNames pkg))
+                  wanted
+                  pkgs
+            in foldM' collectPkg (seen, wanted', edges, repos, tSrcs ++ [src]) pkgs
+      collectTarget st@(seen, wanted, edges, repos, tSrcs) (Right nm) =
         case lookupMeta nm of
           Just pkg ->
-            let wanted' = recordWanted (pmSource pkg) (pmName pkg) wanted
-            in visitPkg Set.empty (vis, repos, srcs, wanted') pkg
+            let src     = pmSource pkg
+                wanted' = recordWanted src (pmName pkg) wanted
+            in collectPkg (seen, wanted', edges, repos, tSrcs ++ [src]) pkg
           Nothing -> case lookupRepoSpec (parseDepSpec nm) of
-            Just repoPkg -> Right (vis, repos ++ [repoPkg], srcs, wanted)
+            Just repoPkg -> Right (seen, wanted, edges, repos ++ [repoPkg], tSrcs)
             Nothing
               | Set.member nm (udeInstalled env) -> Right st
               | otherwise -> Left (MissingPkg nm)
 
-      visitPkg stack (vis, repos, srcs, wanted) pkg =
-        let src = pmSource pkg
-        in if Set.member src stack
-             then Left (DepCycle (map renderSourceId (Set.toList stack ++ [src])))
-             else if Set.member src vis
-               then Right (vis, repos, srcs, wanted)
-               else do
-                 let stack' = Set.insert src stack
-                 (vis', repos', srcs', wanted') <- goDeps stack' (vis, repos, srcs, wanted) (depsOf pkg)
-                 Right (Set.insert src vis', repos', srcs' ++ [src], wanted')
+      collectPkg st@(seen, wanted, edges, repos, tSrcs) pkg =
+        let src     = pmSource pkg
+            seenKey = (src, pmName pkg)
+        in if Set.member seenKey seen
+             then Right st
+             else
+               let seen' = Set.insert seenKey seen
+               in collectDeps src (seen', wanted, edges, repos, tSrcs) (depsOf pkg)
 
-      goDeps _ st [] = Right st
-      goDeps stack st@(vis, repos, srcs, wanted) (d : ds)
-        | isSatisfied d = goDeps stack st ds
+      collectDeps _ st [] = Right st
+      collectDeps curSrc st@(seen, wanted, edges, repos, tSrcs) (d : ds)
+        | isSatisfied d = collectDeps curSrc st ds
         | Just repoPkg <- lookupRepoSpec d =
-            goDeps stack (vis, repos ++ [repoPkg], srcs, wanted) ds
+            collectDeps curSrc (seen, wanted, edges, repos ++ [repoPkg], tSrcs) ds
         | otherwise = case lookupMeta (depName d) of
             Just depPkg -> do
-              let wanted' = recordWanted (pmSource depPkg) (pmName depPkg) wanted
-              st' <- visitPkg stack (vis, repos, srcs, wanted') depPkg
-              goDeps stack st' ds
+              let depSrc  = pmSource depPkg
+                  wanted' = recordWanted depSrc (pmName depPkg) wanted
+                  edges'  = if depSrc == curSrc
+                              then edges
+                              else Map.insertWith (++) curSrc [depSrc] edges
+              st' <- collectPkg (seen, wanted', edges', repos, tSrcs) depPkg
+              collectDeps curSrc st' ds
             Nothing -> Left (MissingPkg (renderDepSpec d))
 
-  (_, rawRepos, orderedSrcs, wantedBySrc) <- foldM' visitTarget (Set.empty, [], [], Map.empty) targets
+      visitSrc edges stackSet stackOrd (vis, ordered) src
+        | Set.member src stackSet =
+            let cycStart = dropWhile (/= src) (reverse stackOrd)
+            in Left (DepCycle (map renderSourceId (cycStart ++ [src])))
+        | Set.member src vis = Right (vis, ordered)
+        | otherwise = do
+            let stackSet' = Set.insert src stackSet
+                stackOrd' = src : stackOrd
+                deps      = nub (reverse (Map.findWithDefault [] src edges))
+            (vis', ordered') <- foldM' (visitSrc edges stackSet' stackOrd') (vis, ordered) deps
+            Right (Set.insert src vis', ordered' ++ [src])
+
+  (_, wantedBySrc, srcEdges, rawRepos, targetSrcs) <-
+    foldM' collectTarget (Set.empty, Map.empty, Map.empty, [], []) targets
+  (_, orderedSrcs) <-
+    foldM' (visitSrc srcEdges Set.empty []) (Set.empty, []) (nub targetSrcs)
   let orderedPkgs = [p | s <- nub orderedSrcs, Just p <- [Map.lookup s bySource]]
   Right UnifiedBuildPlan
     { ubpRepoDeps       = nub rawRepos
