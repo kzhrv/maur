@@ -10,6 +10,7 @@ import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Exception (bracket)
 import Control.Monad (filterM, forM, forM_, void, when)
 import Data.ByteString qualified as BS
+import Data.Foldable qualified as F
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, nub, partition, sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -1471,8 +1472,8 @@ resolveUnifiedDepEnv cfg scope initialMetas installed repoSet bindings =
                 Right foundMetas -> do
                   let queried' = Set.union queried (Set.fromList (map depName thirdPartyDeps))
                       env' = env
-                        { udeMetaMap       = foldl' (\m pm -> foldl' (\m2 n -> Map.insert n pm m2) m (nub (pmName pm : pmSplitNames pm))) (udeMetaMap env) foundMetas
-                        , udeBySource      = foldl' (\m pm -> Map.insertWith (\new old -> pickMetaRep old new) (pmSource pm) pm m) (udeBySource env) foundMetas
+                        { udeMetaMap       = F.foldl' (\m pm -> F.foldl' (\m2 n -> Map.insert n pm m2) m (nub (pmName pm : pmSplitNames pm))) (udeMetaMap env) foundMetas
+                        , udeBySource      = F.foldl' (\m pm -> Map.insertWith (\new old -> pickMetaRep old new) (pmSource pm) pm m) (udeBySource env) foundMetas
                         , udeSatisfiedDeps = Set.union (udeSatisfiedDeps env) newlySat
                         , udeRepoProviders = Map.union repoProvs (udeRepoProviders env)
                         }

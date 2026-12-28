@@ -30,7 +30,7 @@ Prerequisites on Arch Linux: `git`, `ghc`, `cabal-install`, `gcc`, `libarchive`,
 git clone https://tangled.org/kzhrv.tngl.sh/maur
 cd maur
 
-# Build maur (cabal.project fetches pinned kline v0.2.0 from Tangled)
+# Build maur (cabal.project fetches pinned kline v0.2.1 from Tangled)
 # and install maur + completions + manpage into ~/.local
 make install-local
 

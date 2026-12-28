@@ -22,6 +22,7 @@ module Maur.Graph
   , classifyTangledDepChoice
   ) where
 
+import Data.Foldable qualified as F
 import Data.List (nub, sortBy)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -552,8 +553,8 @@ planUnifiedBuildOrder includeCheck targets env = do
         case metasForSource src of
           [] -> Left (MissingPkg (renderSourceId src))
           pkgs ->
-            let wanted' = foldl'
-                  (\w pkg -> foldl' (\w2 n -> recordWanted src n w2) w (if null (pmSplitNames pkg) then [pmName pkg] else pmSplitNames pkg))
+            let wanted' = F.foldl'
+                  (\w pkg -> F.foldl' (\w2 n -> recordWanted src n w2) w (if null (pmSplitNames pkg) then [pmName pkg] else pmSplitNames pkg))
                   wanted
                   pkgs
             in foldM' collectPkg (seen, wanted', edges, repos, tSrcs ++ [src]) pkgs

@@ -13,7 +13,7 @@
 
 meta {
   name        = "maur"
-  version     = "0.2.0.0"
+  version     = "0.2.1.0"
   release     = 1
   description = "Sandboxed Arch Linux AUR package orchestrator powered by kline"
   url         = "https://tangled.org/kzhrv.tngl.sh/maur"
@@ -24,11 +24,11 @@ meta {
     "maur-tangled: decentralized Tangled AUR discovery, provenance, and publishing",
     "aur-diff-check: AI-assisted Jev/OpenRouter diff triage during maur review"
   ]
-  makedepends = ["ghc", "cabal-install", "gcc", "libarchive", "zstd"]
+  makedepends = ["ghc", "ghc-static", "cabal-install", "gcc", "libarchive", "zstd"]
   kline_repo  = "https://tangled.org/kzhrv.tngl.sh/kline"
-  kline_tag   = "v0.2.0"
-  kline_rev   = "e5f09ff3305eb35f44baefe3e9e7dab613eba7f2"
-  sources     = ["git+https://tangled.org/kzhrv.tngl.sh/kline#commit=e5f09ff3305eb35f44baefe3e9e7dab613eba7f2"]
+  kline_tag   = "v0.2.1"
+  kline_rev   = "debf75cb0f1b4abb46f0923639eb5c74cc25ffdf"
+  sources     = ["git+https://tangled.org/kzhrv.tngl.sh/kline#commit=debf75cb0f1b4abb46f0923639eb5c74cc25ffdf"]
   feedback_title = "package-feedback"
   feedback_uri = "at://did:plc:u2ab75tpytaknnm657abtfxd/org.tangled.track.ticket/1"
 }

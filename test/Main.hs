@@ -4572,11 +4572,11 @@ testSourcesWithPrepareAndVerifyDiag inSandbox = do
       , Right ActVersion
       , Right ActVersion
       , Right ActVersion
-      , "0.2.0.0"
+      , "0.2.1.0"
       , ExitSuccess
-      , "maur 0.2.0.0"
+      , "maur 0.2.1.0"
       , ExitSuccess
-      , "maur 0.2.0.0"
+      , "maur 0.2.1.0"
       )
       ( parseCliArgs ["-v"]
       , parseCliArgs ["-V"]

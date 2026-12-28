@@ -23,6 +23,7 @@ module Maur.Github
   ) where
 
 import Data.Char (isAlphaNum, ord)
+import Data.Foldable qualified as F
 import Data.List (nub)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
@@ -244,7 +245,7 @@ decodeGithubCodeSearch raw = do
         Just msg -> Left ("GitHub search error: " <> msg)
         Nothing  -> Left "GitHub code search JSON missing 'items'"
     Just items -> do
-      let grouped = foldl' addItem Map.empty items
+      let grouped = F.foldl' addItem Map.empty items
       Right (Map.elems grouped)
   where
     addItem acc item =
@@ -490,5 +491,5 @@ githubSearch query = do
     mergeHits a b =
       let toKey h = (T.toLower (gshOwner h), T.toLower (gshRepo h), gshPkgDir h)
           m1 = Map.fromList [(toKey h, h) | h <- a]
-          m2 = foldl' (\acc h -> Map.insertWith (\n o -> o { gshRecipeFiles = nub (gshRecipeFiles o ++ gshRecipeFiles n) }) (toKey h) h acc) m1 b
+          m2 = F.foldl' (\acc h -> Map.insertWith (\n o -> o { gshRecipeFiles = nub (gshRecipeFiles o ++ gshRecipeFiles n) }) (toKey h) h acc) m1 b
       in Map.elems m2

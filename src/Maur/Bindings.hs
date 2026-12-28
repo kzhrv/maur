@@ -26,6 +26,7 @@ module Maur.Bindings
   ) where
 
 import Control.Exception (IOException, bracket, displayException, try)
+import Data.Foldable qualified as F
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -244,11 +245,11 @@ modifyBindings cfg f =
 
 upsertBindings :: MaurConfig -> [(Text, PkgBinding)] -> IO (Either Text BindingsStore)
 upsertBindings cfg pairs =
-  modifyBindings cfg (\(BindingsStore m) -> BindingsStore (foldl' (\acc (k, v) -> Map.insert k v acc) m pairs))
+  modifyBindings cfg (\(BindingsStore m) -> BindingsStore (F.foldl' (\acc (k, v) -> Map.insert k v acc) m pairs))
 
 removeBindings :: MaurConfig -> [Text] -> IO (Either Text BindingsStore)
 removeBindings cfg names =
-  modifyBindings cfg (\(BindingsStore m) -> BindingsStore (foldl' (flip Map.delete) m names))
+  modifyBindings cfg (\(BindingsStore m) -> BindingsStore (F.foldl' (flip Map.delete) m names))
 
 -- ---------------------------------------------------------------------------
 -- Reconciliation against `pacman -Q` & provider-switch detection

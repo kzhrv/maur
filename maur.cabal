@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               maur
-version:            0.2.0.0
+version:            0.2.1.0
 synopsis:           Sandboxed Arch Linux AUR package orchestrator powered by kline
 description:
   maur orchestrates Arch Linux AUR package builds and upgrades on top of the
@@ -34,11 +34,19 @@ source-repository head
 
 common warnings
   ghc-options:        -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints
-  default-language:   GHC2024
+  default-language:   GHC2021
   default-extensions:
     BlockArguments
+    DataKinds
+    DerivingStrategies
+    DisambiguateRecordFields
+    ExplicitNamespaces
+    GADTs
+    LambdaCase
     OverloadedStrings
+    RoleAnnotations
     TypeFamilies
+    TypeOperators
 
 library
   import:           warnings
@@ -75,7 +83,7 @@ library
   autogen-modules:
     Paths_maur
   build-depends:
-    , base        >= 4.19 && < 5
+    , base        >= 4.18 && < 5
     , bytestring  >= 0.11 && < 0.13
     , containers  >= 0.6  && < 0.8
     , directory   >= 1.3  && < 1.4

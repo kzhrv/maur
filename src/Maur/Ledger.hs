@@ -86,6 +86,7 @@ import Control.Monad (void)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum, isHexDigit)
+import Data.Foldable qualified as F
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, mapMaybe, maybeToList)
@@ -625,7 +626,7 @@ filterValidAttestations
   -> [ReviewAttestation]
   -> Map Text [ReviewAttestation]
 filterValidAttestations expectedShas =
-  fmap reverse . foldl' step Map.empty
+  fmap reverse . F.foldl' step Map.empty
   where
     step acc att =
       case Map.lookup (raBase att) expectedShas of
@@ -1228,7 +1229,7 @@ findCachedAttestations cfg pkgBase diffSha256
                         , raStatus a == "checked"
                         , raDiffSha256 a == diffSha256
                         ]
-                      dedup = foldl'
+                      dedup = F.foldl'
                         (\m a -> Map.insert (raHook a, raModel a, raPromptVersion a) a m)
                         Map.empty
                         matching

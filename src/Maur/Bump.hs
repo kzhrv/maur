@@ -40,6 +40,7 @@ import Control.Monad (foldM, when)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString qualified as BS
 import Data.Char (isAlpha, isAlphaNum, isDigit, isHexDigit, isSpace, ord)
+import Data.Foldable qualified as F
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IM
 import Data.IntSet qualified as IS
@@ -312,7 +313,7 @@ regexFullMatch pat0 input = do
         go vis (s : qs) = case IM.lookup s trans of
           Just (StepEps nexts) ->
             let fresh = filter (`IS.notMember` vis) nexts
-            in go (foldl' (flip IS.insert) vis fresh) (fresh ++ qs)
+            in go (F.foldl' (flip IS.insert) vis fresh) (fresh ++ qs)
           _ -> go vis qs
 
     stepSet trans cur c =
@@ -352,7 +353,7 @@ parseConcat s0 = go [] s0
         go (atom : acc) r1
     combine []       = REps
     combine [x]      = x
-    combine (x : xs) = foldl' RSeq x xs
+    combine (x : xs) = F.foldl' RSeq x xs
 
 parseQuant :: String -> Either Text (RNode, String)
 parseQuant s = do
@@ -749,7 +750,7 @@ decodeTangledListTagsJson repoDid annotatedOnly raw = do
 -- preferring peeled @^{}@ commit OIDs for annotated tags.
 parseGitLsRemoteTags :: Text -> [(Text, Text)]
 parseGitLsRemoteTags raw =
-  Map.toList (foldl' insertLine Map.empty (T.lines raw))
+  Map.toList (F.foldl' insertLine Map.empty (T.lines raw))
   where
     insertLine acc line =
       case T.words line of

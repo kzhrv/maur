@@ -435,8 +435,8 @@ entry check {
 #### Self-Hosting Two-Stage `KBUILD.kl` (`maur` Building Itself)
 
 `maur`'s own repository ships a complete two-stage [KBUILD.kl](KBUILD.kl) using `kline`'s in-process `fs.*` primitives (`fs.mkdir`, `fs.is_dir`, `fs.write ... atomic=true`) and parameterized `def` helpers (`def gen_comp $shell $dir $file { ... }`) with zero `/bin/sh` wrappers:
-1. `entry prepare` (online `prepareSandbox`): fetches the pinned `kline` `v0.2.0` commit from Tangled and atomically writes offline `.kbuild/cabal.project` + `.kbuild/cabal.config` via `fs.write ... atomic=true`.
-2. `entry build` (strictly offline `buildSandbox`): runs `cabal build --offline`, stages binary + docs + manpage + bash/zsh/fish completions (via parameterized `def gen_comp`), atomically writes `.PKGINFO` (reading `PACKAGER` from env with fallback `"Unknown Packager"`), sets `env.unset LC_ALL` + `LANG=C` + `LC_CTYPE=C.UTF-8` + `LC_COLLATE=C` (preserving Unicode filenames cleanly), emits `.MTREE` (enabling Checkpoint 2 SUID/artifact diffing), and packs a root-owned `maur-0.2.0.0-1-x86_64.pkg.tar.zst` via `bsdtar --uid 0 --gid 0 | zstd`.
+1. `entry prepare` (online `prepareSandbox`): fetches the pinned `kline` `v0.2.1` commit from Tangled and atomically writes offline `.kbuild/cabal.project` + `.kbuild/cabal.config` via `fs.write ... atomic=true`.
+2. `entry build` (strictly offline `buildSandbox`): runs `cabal build --offline`, stages binary + docs + manpage + bash/zsh/fish completions (via parameterized `def gen_comp`), atomically writes `.PKGINFO` (reading `PACKAGER` from env with fallback `"Unknown Packager"`), sets `env.unset LC_ALL` + `LANG=C` + `LC_CTYPE=C.UTF-8` + `LC_COLLATE=C` (preserving Unicode filenames cleanly), emits `.MTREE` (enabling Checkpoint 2 SUID/artifact diffing), and packs a root-owned `maur-0.2.1.0-1-x86_64.pkg.tar.zst` via `bsdtar --uid 0 --gid 0 | zstd`.
 3. `entry check` (offline `buildSandbox`): runs `cabal test --offline` automatically (unless `--no-check`).
 
 > **Tip for binary/AppImage packages:** avoid executing untrusted upstream `--appimage-extract` stubs at build time — compute the Type-2 SquashFS offset from `readelf -h` (`e_shoff + e_shentsize * e_shnum`) and extract directly with `unsquashfs -q -n -o $OFFSET` inside strictly offline `entry build`.
@@ -465,7 +465,7 @@ maur inspect aur/bb-desktop-bin
 maur inspect kzhrv.tngl.sh/kline
 maur inspect gh:kzhrv/kline
 maur inspect github/kzhrv/aur-diff-check
-maur inspect https://github.com/kzhrv/kline@v0.2.0
+maur inspect https://github.com/kzhrv/kline@v0.2.1
 
 # Search across forges (or enable sources = ["aur", "tangled", "github"] in config.kl):
 maur search --aur     bb-desktop
