@@ -164,7 +164,7 @@ data MaurConfig = MaurConfig
   , cfgCleanBuild         :: !Bool               -- ^ Wipe prior build artifacts before prepare/build
   , cfgRebuild            :: !Bool               -- ^ Rebuild even when an AUR package is already up-to-date
   , cfgStep               :: !Bool               -- ^ Execute compiled plan.kl interactively step-by-step
-  , cfgSources            :: ![Text]             -- ^ Enabled remote sources in priority order (e.g. ["aur", "tangled"])
+  , cfgSources            :: ![Text]             -- ^ Enabled remote sources in priority order (e.g. ["aur", "tangled", "github"])
   , cfgSourcesExplicit    :: !Bool               -- ^ True if user explicitly configured sources via config.kl or MAUR_SOURCES
   , cfgTangledHelper      :: !Text               -- ^ Companion helper binary name or path (default "maur-tangled")
   , cfgTangledAppview     :: !Text               -- ^ Tangled appview URL (default "https://api.tangled.org")
@@ -291,7 +291,7 @@ applyConfigMeta home m cfg0 =
           ++ fromMaybe [] (metaTextList "reviewers" m)
       parsedRevs = filter (not . null) (map (splitCmdWords home) rawRevs)
       mSrcList = metaTextList "sources" m
-      normSources = nub . filter (`elem` ["aur", "tangled"]) . map (T.toLower . T.strip)
+      normSources = nub . filter (`elem` ["aur", "tangled", "github"]) . map (T.toLower . T.strip)
       parsedProviders = Map.fromList
         [ (k, v)
         | entry <- fromMaybe [] (metaTextList "providers" m)
@@ -456,7 +456,7 @@ defaultMaurConfig = do
             _                     -> cfgTangledHelper cfg1
           envSrcs = case mSrcs of
             Just s | not (null s) ->
-              let parsed = nub (filter (`elem` ["aur", "tangled"]) (map (T.toLower . T.strip) (T.splitOn "," (T.pack s))))
+              let parsed = nub (filter (`elem` ["aur", "tangled", "github"]) (map (T.toLower . T.strip) (T.splitOn "," (T.pack s))))
               in if null parsed then Nothing else Just parsed
             _ -> Nothing
       hasHelper <- helperExistsOnSystem tangledHelperEnv

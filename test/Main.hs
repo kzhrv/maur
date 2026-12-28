@@ -3702,8 +3702,16 @@ testGithubAndAurInspectParity = do
     , "fd.heredoc 8" `T.isInfixOf` ghFetchPlan
     )
 
+  let cfgPath = tmp </> "config-gh.kl"
+  writeFile cfgPath "meta { sources = [\"aur\", \"tangled\", \"github\", \"unknown\"] }\n"
+  eCfgMeta <- loadConfigFile cfgPath
+  let cfgGh = either (const cfg0) (\m -> applyConfigMeta tmp m cfg0) eCfgMeta
+  rCfgSrcs <- assertEq "config.kl sources accepts github alongside aur and tangled"
+    (Right ["aur", "tangled", "github"], True)
+    (cfgSources cfgGh <$ eCfgMeta, cfgSourcesExplicit cfgGh)
+
   removeDirectoryRecursive tmp
-  pure [rGhRefs, rGhDec, rRecipes, rProv]
+  pure [rGhRefs, rGhDec, rRecipes, rProv, rCfgSrcs]
 
 -- ---------------------------------------------------------------------------
 -- Upstream version discovery (.nvchecker.toml) & atomic recipe bumping
