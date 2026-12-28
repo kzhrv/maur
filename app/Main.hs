@@ -101,6 +101,7 @@ import Maur.Config
   , defaultMaurConfig
   , ledgerGitDir
   , listPkgCaps
+  , maurVersion
   , pkgCacheDir
   , pkgCapsFile
   , renderColorMode
@@ -359,6 +360,7 @@ usage = unlines
   , "  maur clean [--all] [--dry-run]       Remove build artifacts (or --all cached repos)"
   , "  maur pack <dir> <pkgdir> [out]       Generate .PKGINFO and pack root-owned .pkg.tar.zst"
   , "  maur completions bash|zsh|fish       Print shell completion script to stdout"
+  , "  maur -v | --version | version        Print maur version"
   , "  maur -Q* | -R* | -U* | -D* | -F*     Pass-through to pacman (-R* reconciles bindings.json)"
   , ""
   , "Flags:"
@@ -2093,10 +2095,19 @@ formatBuildEntry (cSha, br) =
 main :: IO ()
 main = do
   args <- getArgs
-  cfg0 <- defaultMaurConfig >>= either die pure
   action <- either die pure (parseCliArgs args)
   case action of
-    ActHelp -> putStr usage
+    ActHelp    -> putStr usage
+    ActVersion -> TIO.putStrLn ("maur " <> maurVersion)
+    _ -> do
+      cfg0 <- defaultMaurConfig >>= either die pure
+      dispatchAction cfg0 action
+
+dispatchAction :: MaurConfig -> CliAction -> IO ()
+dispatchAction cfg0 action =
+  case action of
+    ActHelp    -> putStr usage
+    ActVersion -> TIO.putStrLn ("maur " <> maurVersion)
 
     ActUpgrade uo -> runUpgrade cfg0 uo
 

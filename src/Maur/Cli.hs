@@ -209,6 +209,7 @@ defaultExportOpts = ExportOpts
 
 data CliAction
   = ActHelp
+  | ActVersion
   | ActUpgrade !UpgradeOpts
   | ActBuild !CommonFlags ![Text]
   | ActSyncInstall !CommonFlags ![Text]              -- ^ -S <pkgs...>: official repo + AUR/Tangled install
@@ -252,11 +253,15 @@ data CliAction
 -- | Purely parse CLI arguments into a structured 'CliAction'.
 -- Bare @maur@ (empty arg list) maps directly to full official + AUR upgrade.
 parseCliArgs :: [String] -> Either Text CliAction
-parseCliArgs []           = Right (ActUpgrade defaultUpgradeOpts)
-parseCliArgs ["-h"]       = Right ActHelp
-parseCliArgs ["--help"]   = Right ActHelp
-parseCliArgs ["help"]     = Right ActHelp
-parseCliArgs ["config"]      = Right ActConfig
+parseCliArgs []             = Right (ActUpgrade defaultUpgradeOpts)
+parseCliArgs ["-h"]         = Right ActHelp
+parseCliArgs ["--help"]     = Right ActHelp
+parseCliArgs ["help"]       = Right ActHelp
+parseCliArgs ["-v"]         = Right ActVersion
+parseCliArgs ["-V"]         = Right ActVersion
+parseCliArgs ["--version"]  = Right ActVersion
+parseCliArgs ["version"]    = Right ActVersion
+parseCliArgs ["config"]     = Right ActConfig
 
 parseCliArgs ("upgrade" : rest) = parseUpgradeArgs defaultUpgradeOpts rest
 parseCliArgs ("build"   : rest) = do

@@ -1,7 +1,8 @@
 -- | Configuration, XDG paths, declarative @config.kl@ loader (powered by
 -- @kline@'s static @meta { ... }@ parser), and per-package sandbox policies.
 module Maur.Config
-  ( ColorMode (..)
+  ( maurVersion
+  , ColorMode (..)
   , parseColorMode
   , renderColorMode
   , ReviewArtifactMode (..)
@@ -38,7 +39,9 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
+import Data.Version (showVersion)
 import Data.Word (Word64)
+import Paths_maur qualified as Paths
 import System.Directory (canonicalizePath, doesDirectoryExist, doesFileExist, findExecutable, getHomeDirectory, listDirectory)
 import System.Environment (lookupEnv)
 import System.FilePath (dropExtension, takeExtension, (</>))
@@ -48,6 +51,10 @@ import Kline.Frontend.AST (Script (..), Stmt (..))
 import Kline.Frontend.Meta (Meta, metaBool, metaInt, metaText, metaTextList)
 import Kline.Frontend.Parser (parseScript)
 import Kline.Frontend.Span (Diag (..), Located (..), formatDiag)
+
+-- | Package version compiled from @maur.cabal@ (@Paths_maur@).
+maurVersion :: Text
+maurVersion = T.pack (showVersion Paths.version)
 
 -- | Output coloring policy for @pacman@ and @maur@ diff views.
 data ColorMode = ColorAuto | ColorAlways | ColorNever

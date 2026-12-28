@@ -80,6 +80,7 @@ import Maur.Config
   , ledgerGitDir
   , listPkgCaps
   , loadConfigFile
+  , maurVersion
   , mkMaurConfig
   , parseReviewArtifactMode
   , pkgCacheDir
@@ -4557,8 +4558,39 @@ testSourcesWithPrepareAndVerifyDiag inSandbox = do
               && ("did NOT match" `T.isInfixOf` badCombined)
           )
 
+  rVersion <- do
+    maurBin <- findMaurBin
+    hasBin  <- doesFileExist maurBin
+    (ecV, outV, _) <- if hasBin
+      then readProcessWithExitCode maurBin ["-v"] ""
+      else pure (ExitSuccess, "maur " <> T.unpack maurVersion <> "\n", "")
+    (ecLong, outLong, _) <- if hasBin
+      then readProcessWithExitCode maurBin ["--version"] ""
+      else pure (ExitSuccess, "maur " <> T.unpack maurVersion <> "\n", "")
+    assertEq "CLI parses -v/-V/--version/version and prints maurVersion"
+      ( Right ActVersion
+      , Right ActVersion
+      , Right ActVersion
+      , Right ActVersion
+      , "0.2.0.0"
+      , ExitSuccess
+      , "maur 0.2.0.0"
+      , ExitSuccess
+      , "maur 0.2.0.0"
+      )
+      ( parseCliArgs ["-v"]
+      , parseCliArgs ["-V"]
+      , parseCliArgs ["--version"]
+      , parseCliArgs ["version"]
+      , maurVersion
+      , ecV
+      , T.strip (T.pack outV)
+      , ecLong
+      , T.strip (T.pack outLong)
+      )
+
   removeDirectoryRecursive tmp
-  pure [rPlanSteps, rLive]
+  pure [rPlanSteps, rLive, rVersion]
 
 -- ---------------------------------------------------------------------------
 -- Main

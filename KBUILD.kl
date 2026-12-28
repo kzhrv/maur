@@ -13,7 +13,7 @@
 
 meta {
   name        = "maur"
-  version     = "0.1.0.0"
+  version     = "0.2.0.0"
   release     = 1
   description = "Sandboxed Arch Linux AUR package orchestrator powered by kline"
   url         = "https://tangled.org/kzhrv.tngl.sh/maur"

@@ -1,4 +1,4 @@
-.TH MAUR 1 "2026-12-22" "maur 0.1.0.0" "User Commands"
+.TH MAUR 1 "2026-12-28" "maur 0.2.0.0" "User Commands"
 .SH NAME
 maur \- sandboxed Arch Linux AUR package orchestrator powered by kline
 .SH SYNOPSIS
@@ -7,6 +7,9 @@ maur \- sandboxed Arch Linux AUR package orchestrator powered by kline
 .br
 .B maur
 .IR command\  [ flags ]\ [ targets... ]
+.br
+.B maur
+.BR \-v | \-V | \-\-version
 .br
 .B maur
 .BR \-Syu | \-Syyu | \-Sua | \-S | \-Ss | \-Si | \-Q* | \-R* | \-U* | \-D* | \-F*
@@ -442,6 +445,11 @@ overrides).
 .TP
 .BI completions " bash|zsh|fish"
 Print shell completion scripts to stdout.
+.TP
+.BR \-v ", " \-V ", " \-\-version ", " version
+Print the installed
+.B maur
+version and exit.
 .TP
 .BR \-Q* ", " \-R* ", " \-U* ", " \-D* ", " \-F*
 Pass through directly to
