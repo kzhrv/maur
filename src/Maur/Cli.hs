@@ -5,6 +5,9 @@
 module Maur.Cli
   ( SourceScope (..)
   , SourcesOp (..)
+  , IndexRefreshOpts (..)
+  , defaultIndexRefreshOpts
+  , IndexOp (..)
   , InitOpts (..)
   , defaultInitOpts
   , PushOpts (..)
@@ -27,6 +30,7 @@ import Data.Text qualified as T
 
 import Maur.Completions (ShellKind, parseShellKind)
 import Maur.Config (ColorMode, parseColorMode)
+import Maur.Index (CompleteFormat (..))
 
 -- | Optional CLI source scoping filter (@--aur@ / @--tangled@).
 data SourceScope = ScopeDefault | ScopeAurOnly | ScopeTangledOnly | ScopeGithubOnly
@@ -34,6 +38,31 @@ data SourceScope = ScopeDefault | ScopeAurOnly | ScopeTangledOnly | ScopeGithubO
 
 -- | Subcommands for @maur sources [list|verify|prune]@.
 data SourcesOp = SourcesList | SourcesVerify | SourcesPrune
+  deriving (Eq, Show)
+
+-- | Options for @maur index refresh@.
+data IndexRefreshOpts = IndexRefreshOpts
+  { iroAur      :: !Bool
+  , iroTangled  :: !Bool
+  , iroRepos    :: !Bool
+  , iroForce    :: !Bool
+  , iroMaxPages :: !Int
+  }
+  deriving (Eq, Show)
+
+defaultIndexRefreshOpts :: IndexRefreshOpts
+defaultIndexRefreshOpts = IndexRefreshOpts
+  { iroAur      = False
+  , iroTangled  = False
+  , iroRepos    = False
+  , iroForce    = False
+  , iroMaxPages = 5
+  }
+
+-- | Subcommands for @maur index [status|refresh]@.
+data IndexOp
+  = IndexStatus
+  | IndexRefresh !IndexRefreshOpts
   deriving (Eq, Show)
 
 -- | Flags shared across @upgrade@, @build@, @plan@, and @-S*@ commands.
@@ -221,6 +250,8 @@ data CliAction
   | ActAuth ![Text]                                  -- ^ auth <login|status|switch|logout> ...
   | ActAuthSetupGit !CommonFlags                     -- ^ auth setup-git
   | ActSources !SourcesOp                            -- ^ sources [list|verify|prune]
+  | ActIndex !IndexOp                                -- ^ index [status|refresh]
+  | ActComplete !CompleteFormat ![Text]              -- ^ hidden fast-path completion engine
   | ActVote !CommonFlags !Text !Bool                 -- ^ flags, ref, dedup?
   | ActUnvote !CommonFlags !Text                     -- ^ flags, ref
   | ActFeedbackList !CommonFlags !Text               -- ^ feedback [list] <ref>
@@ -299,6 +330,11 @@ parseCliArgs ["sources", "list"]   = Right (ActSources SourcesList)
 parseCliArgs ["sources", "verify"] = Right (ActSources SourcesVerify)
 parseCliArgs ["sources", "prune"]  = Right (ActSources SourcesPrune)
 parseCliArgs ("sources" : _)       = Left "sources expects one of: list, verify, prune"
+parseCliArgs ["index"]                  = Right (ActIndex IndexStatus)
+parseCliArgs ["index", "status"]        = Right (ActIndex IndexStatus)
+parseCliArgs ("index" : "refresh" : xs) = parseIndexRefreshArgs defaultIndexRefreshOpts xs
+parseCliArgs ("index" : _)              = Left "index expects one of: status, refresh"
+parseCliArgs ("__complete" : rest)      = parseCompleteArgs CmpPlain rest
 parseCliArgs ("vote" : rest) = parseVoteArgs rest
 parseCliArgs ("unvote" : rest) = do
   (fl, pos) <- parseCommonFlags defaultCommonFlags rest
@@ -690,6 +726,42 @@ parseExportArgs opts (arg : xs)
   | Just d <- stripPrefix "--dir=" arg, not (null d) =
       parseExportArgs opts { eoDir = Just (T.pack d) } xs
   | otherwise = Left ("unknown export argument: " <> T.pack arg)
+
+parseIndexRefreshArgs :: IndexRefreshOpts -> [String] -> Either Text CliAction
+parseIndexRefreshArgs opts [] = Right (ActIndex (IndexRefresh opts))
+parseIndexRefreshArgs opts ("--aur" : xs)     = parseIndexRefreshArgs opts { iroAur = True } xs
+parseIndexRefreshArgs opts ("--tangled" : xs) = parseIndexRefreshArgs opts { iroTangled = True } xs
+parseIndexRefreshArgs opts ("--repos" : xs)   = parseIndexRefreshArgs opts { iroRepos = True } xs
+parseIndexRefreshArgs opts ("--force" : xs)   = parseIndexRefreshArgs opts { iroForce = True } xs
+parseIndexRefreshArgs opts ("--max-pages" : nStr : xs) =
+  case reads nStr of
+    [(n, "")] | n > 0 -> parseIndexRefreshArgs opts { iroMaxPages = n } xs
+    _ -> Left ("--max-pages expects a positive integer, got: " <> T.pack nStr)
+parseIndexRefreshArgs _ ["--max-pages"] = Left "--max-pages expects a positive integer"
+parseIndexRefreshArgs opts (arg : xs)
+  | Just nStr <- stripPrefix "--max-pages=" arg =
+      case reads nStr of
+        [(n, "")] | n > 0 -> parseIndexRefreshArgs opts { iroMaxPages = n } xs
+        _ -> Left ("--max-pages expects a positive integer, got: " <> T.pack nStr)
+  | otherwise = Left ("unknown index refresh option: " <> T.pack arg)
+
+parseCompleteArgs :: CompleteFormat -> [String] -> Either Text CliAction
+parseCompleteArgs fmt ("--" : ws) = Right (ActComplete fmt (map T.pack ws))
+parseCompleteArgs _ ("--format" : f : rest) = do
+  fmt <- parseFmt f
+  parseCompleteArgs fmt rest
+parseCompleteArgs fmt (arg : rest)
+  | Just f <- stripPrefix "--format=" arg = do
+      fmt' <- parseFmt f
+      parseCompleteArgs fmt' rest
+  | otherwise = Right (ActComplete fmt (map T.pack (arg : rest)))
+parseCompleteArgs fmt [] = Right (ActComplete fmt [""])
+
+parseFmt :: String -> Either Text CompleteFormat
+parseFmt "plain" = Right CmpPlain
+parseFmt "fish"  = Right CmpFish
+parseFmt "zsh"   = Right CmpZsh
+parseFmt other   = Left ("unknown __complete format: " <> T.pack other)
 
 extractSearchInfoFlags :: [String] -> Either Text (SourceScope, Maybe ColorMode, [String])
 extractSearchInfoFlags = go ScopeDefault Nothing []

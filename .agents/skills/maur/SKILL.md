@@ -43,6 +43,7 @@ description: >-
   maur -S      <ref>                      # installs official + AUR/Tangled/GitHub packages
   maur -G      <ref> [dest]               # clone locally without installing
   maur sources list | verify | prune      # verify Tangled DIDs & GitHub permanent repo_id/owner_id
+  maur index status | refresh [--tangled] # local zero-network <TAB> completion index (ETag AUR + repos + passive Tangled/GitHub)
   maur bump [--check|--dry-run] [<ver>]   # discover/bump upstream via .nvchecker.toml (GitHub/Tangled/Git)
   maur export [--check|--stdout]          # compile KBUILD.kl (entry package) -> PKGBUILD + .SRCINFO
   ```

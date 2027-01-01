@@ -22,6 +22,8 @@ module Maur.Github
   , githubSearch
   ) where
 
+import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (SomeException, try)
 import Data.Char (isAlphaNum, ord)
 import Data.Foldable qualified as F
 import Data.List (nub)
@@ -476,8 +478,12 @@ githubSearch query = do
     Just _ -> do
       let qKb = githubApiBase <> "/search/code?per_page=20&q=" <> urlEncode (query <> " filename:KBUILD.kl")
           qSi = githubApiBase <> "/search/code?per_page=20&q=" <> urlEncode (query <> " filename:.SRCINFO")
-      eKb <- githubCurlGet mTok "application/vnd.github+json" qKb
-      eSi <- githubCurlGet mTok "application/vnd.github+json" qSi
+      vKb <- newEmptyMVar
+      vSi <- newEmptyMVar
+      _ <- forkIO (try @SomeException (githubCurlGet mTok "application/vnd.github+json" qKb) >>= putMVar vKb)
+      _ <- forkIO (try @SomeException (githubCurlGet mTok "application/vnd.github+json" qSi) >>= putMVar vSi)
+      eKb <- either (Left . T.pack . show) id <$> takeMVar vKb
+      eSi <- either (Left . T.pack . show) id <$> takeMVar vSi
       case (eKb >>= decodeGithubCodeSearch, eSi >>= decodeGithubCodeSearch) of
         (Right hs1, Right hs2) -> pure (Right (mergeHits hs1 hs2, True))
         (Right hs1, Left _)    -> pure (Right (hs1, True))

@@ -60,10 +60,18 @@ maur -Sua --devel --dry-run
 maur -S ripgrep yay
 maur install --allow-net-build some-go-pkg
 
-# Search & info (official repos + AUR for -Ss/-Si; AUR-only for search/info)
+# Search & info (concurrent live AUR + Tangled + GitHub; -Ss/-Si also include official repos)
 maur -Ss neovim
 maur -Si yay
 maur search ripgrep
+
+# Dynamic shell tab completion (bash / zsh / fish — <10ms, strictly zero network during <TAB>)
+maur completions fish > ~/.config/fish/completions/maur.fish
+maur completions zsh  > ~/.zsh/completions/_maur
+maur completions bash > ~/.local/share/bash-completion/completions/maur
+maur index refresh                       # caches official repos + AUR packages.gz (ETag conditional)
+maur index refresh --tangled             # optional bounded Tangled Bobbin seed (default 5 pages)
+maur index status                        # inspect live & cached completion index counts/ages
 
 # Read-only and mutating pacman pass-throughs
 maur -Qm
@@ -436,7 +444,7 @@ entry check {
 
 `maur`'s own repository ships a complete two-stage [KBUILD.kl](KBUILD.kl) using `kline`'s in-process `fs.*` primitives (`fs.mkdir`, `fs.is_dir`, `fs.write ... atomic=true`) and parameterized `def` helpers (`def gen_comp $shell $dir $file { ... }`) with zero `/bin/sh` wrappers:
 1. `entry prepare` (online `prepareSandbox`): fetches the pinned `kline` `v0.2.1` commit from Tangled and atomically writes offline `.kbuild/cabal.project` + `.kbuild/cabal.config` via `fs.write ... atomic=true`.
-2. `entry build` (strictly offline `buildSandbox`): runs `cabal build --offline`, stages binary + docs + manpage + bash/zsh/fish completions (via parameterized `def gen_comp`), atomically writes `.PKGINFO` (reading `PACKAGER` from env with fallback `"Unknown Packager"`), sets `env.unset LC_ALL` + `LANG=C` + `LC_CTYPE=C.UTF-8` + `LC_COLLATE=C` (preserving Unicode filenames cleanly), emits `.MTREE` (enabling Checkpoint 2 SUID/artifact diffing), and packs a root-owned `maur-0.2.2.0-1-x86_64.pkg.tar.zst` via `bsdtar --uid 0 --gid 0 | zstd`.
+2. `entry build` (strictly offline `buildSandbox`): runs `cabal build --offline`, stages binary + docs + manpage + bash/zsh/fish completions (via parameterized `def gen_comp`), atomically writes `.PKGINFO` (reading `PACKAGER` from env with fallback `"Unknown Packager"`), sets `env.unset LC_ALL` + `LANG=C` + `LC_CTYPE=C.UTF-8` + `LC_COLLATE=C` (preserving Unicode filenames cleanly), emits `.MTREE` (enabling Checkpoint 2 SUID/artifact diffing), and packs a root-owned `maur-0.2.3.0-1-x86_64.pkg.tar.zst` via `bsdtar --uid 0 --gid 0 | zstd`.
 3. `entry check` (offline `buildSandbox`): runs `cabal test --offline` automatically (unless `--no-check`).
 
 > **Tip for binary/AppImage packages:** avoid executing untrusted upstream `--appimage-extract` stubs at build time — compute the Type-2 SquashFS offset from `readelf -h` (`e_shoff + e_shentsize * e_shnum`) and extract directly with `unsquashfs -q -n -o $OFFSET` inside strictly offline `entry build`.
@@ -583,13 +591,14 @@ Before touching any remote, `maur push` enforces **all-or-nothing gates**:
 | [Maur.Kbuild](src/Maur/Kbuild.hs) / [Maur.Pipeline](src/Maur/Pipeline.hs) | `KBUILD.kl` `autoPrepareProg`, UTF-8-safe `.MTREE` + `.pkg.tar.zst` `packArchiveProg`, and full stage pipelines |
 | [Maur.Plan](src/Maur/Plan.hs) / [Maur.Crypto](src/Maur/Crypto.hs) | Canonical `plan.kl` compiler, `PKGBUILD` step splitter, `Kline.Backend.Verify`-backed `bsCaps` & semantic `plan_delta`, `kline`-backed SHA-256, `diagnoseStepFailure`, `--step` + delegation to `Kline.Repl`, `.MTREE` risk analysis |
 | [Maur.Review](src/Maur/Review.hs) / [Maur.Ledger](src/Maur/Ledger.hs) | Hardened batch diff review, TOCTOU verification, external reviewers, 2-checkpoint `ledger.git` |
-| [Maur.Cli](src/Maur/Cli.hs) / [Maur.Completions](src/Maur/Completions.hs) | Pure CLI parser (subcommands + pacman flags) and bash/zsh/fish completion generator |
+| [Maur.Cli](src/Maur/Cli.hs) / [Maur.Index](src/Maur/Index.hs) / [Maur.Completions](src/Maur/Completions.hs) | Pure CLI parser (subcommands + pacman flags), fast local completion index (`maur index` / `__complete`), and dynamic bash/zsh/fish completion generators |
 
 ### XDG Files Layout
 
 | Path | Contents |
 |---|---|
 | `$XDG_CONFIG_HOME/maur/config.kl` | Pure static `meta { ... }` user configuration |
+| `$XDG_CACHE_HOME/maur/index/` | Local completion index (`repos.txt`, `aur.txt`+`aur.etag`, passively recorded `tangled.txt` & `github.txt`) used strictly for zero-network `<TAB>` completion |
 | `$XDG_CACHE_HOME/maur/packages/<base>` | Cached classic AUR git clones & build working directories |
 | `$XDG_CACHE_HOME/maur/packages/{tangled,github}/` | Shared read-only git clones for Tangled and GitHub repositories |
 | `$XDG_CACHE_HOME/maur/work/<sourceKey>` | Zero-TOCTOU materialized `git archive` build worktrees for Tangled/GitHub |
@@ -619,6 +628,7 @@ maur review --history [-p] [--plan] [--builds] <key>
 maur review --window <N> <key> | --from-anchor <key> | --anchor <key>
 maur auth login|status|switch|logout|setup-git
 maur sources list|verify|prune               # inspect/verify bindings.json provenance
+maur index [status|refresh [--aur|--tangled|--repos|--force]] # local completion index
 maur vote [--dedup] <ref> | unvote <ref>
 maur feedback [list|post|setup] <ref>        # cross-forge canonical feedback threads
 maur init [<name>] [--here] [--aur] [--github[=<o/r>]] [--no-tangled] [--local-only]

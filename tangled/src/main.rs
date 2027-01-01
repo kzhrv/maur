@@ -19,7 +19,7 @@ use maur_tangled::git_cred::{run_git_credential, token_expiry_secs};
 use maur_tangled::protocol::ErrorResponse;
 use maur_tangled::repo::run_repo_create;
 use maur_tangled::resolve::{ResolveConfig, resolve_repo_with_auth};
-use maur_tangled::search::{SearchOpts, build_http_client, search_with_bearer};
+use maur_tangled::search::{SearchOpts, build_http_client, search_many_with_token_provider};
 use maur_tangled::store::default_state_dir;
 use maur_tangled::vote::{SdkStarBackend, execute_unvote, execute_vote};
 
@@ -90,10 +90,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Search(args) => {
             let opened = open_session(&ctx).await?;
-            let token = mint_search_token(&opened.client, &ctx.appview).await?;
             let http = build_http_client()?;
-            let opts = SearchOpts {
-                query: args.query,
+            let appview = ctx.appview.clone();
+            let client = &opened.client;
+            let base_opts = SearchOpts {
+                query: String::new(),
                 repo: args.repo,
                 limit: args.limit,
                 max_pages: args.max_pages,
@@ -101,7 +102,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 cursor: args.cursor,
                 fallback_queries: args.fallback_query,
             };
-            let resp = search_with_bearer(&http, &ctx.appview, &token.token, &opts).await?;
+            let resp = search_many_with_token_provider(
+                &http,
+                &appview,
+                || async {
+                    let tok = mint_search_token(client, &appview).await?;
+                    Ok(tok.token)
+                },
+                &args.query,
+                &base_opts,
+            )
+            .await?;
             write_json(&resp)
         }
         Command::Resolve(args) => {

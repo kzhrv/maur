@@ -10,7 +10,7 @@
 
 meta {
   name        = "maur-tangled"
-  version     = "0.1.0"
+  version     = "0.2.3"
   release     = 1
   description = "Tangled / AT Protocol companion bridge for maur (maur.tangled/v1)"
   url         = "https://tangled.org/kzhrv.tngl.sh/maur"

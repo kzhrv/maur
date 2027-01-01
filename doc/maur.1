@@ -1,4 +1,4 @@
-.TH MAUR 1 "2026-12-28" "maur 0.2.2.0" "User Commands"
+.TH MAUR 1 "2027-01-01" "maur 0.2.3.0" "User Commands"
 .SH NAME
 maur \- sandboxed Arch Linux AUR package orchestrator powered by kline
 .SH SYNOPSIS
@@ -69,12 +69,18 @@ packages unless
 .B \-\-rebuild
 is passed).
 .TP
-.BI search " <query>..." ", \-Ss <query>..."
-Search AUR via RPC v5 (with exact-match promotion, popularity sorting, and
+.BI search " [\-\-aur|\-\-tangled|\-\-github] <query>..." ", \-Ss [\-\-aur|\-\-tangled|\-\-github] <query>..."
+Search enabled remote forges (AUR RPC v5, Tangled Bobbin, and GitHub) concurrently
+(always live remote, never stale cache), displaying results in deterministic
+AUR, Tangled, GitHub order with exact-match promotion, popularity sorting, and
 .B [Installed]
-badges).
+badges.
+Discovered Tangled and GitHub package references are passively recorded into the
+local shell-completion index under
+.IR $XDG_CACHE_HOME/maur/index/ .
 .B \-Ss
-also searches official repositories.
+also searches official repositories via
+.BR pacman (8).
 .TP
 .BI info " <pkg>..." ", \-Si <pkg>..."
 Show package metadata.
@@ -115,6 +121,51 @@ into an existing Tangled clone
 Inspect, re-verify provenance against origin knots/PDS, or prune externally
 removed package entries in
 .IR $XDG_STATE_HOME/maur/bindings.json .
+.TP
+.BI index " [status|refresh [\-\-aur] [\-\-tangled] [\-\-repos] [\-\-force] [\-\-max-pages <N>]]"
+Inspect or refresh the local shell-completion package index under
+.IR $XDG_CACHE_HOME/maur/index/ .
+.B status
+prints live counts for installed packages
+.RI ( /var/lib/pacman/local )
+and tracked packages
+.RI ( bindings.json " + " ledger.git ),
+plus cached counts and ages for official repos
+.RI ( repos.txt ),
+AUR
+.RI ( aur.txt ),
+Tangled
+.RI ( tangled.txt ),
+and GitHub
+.RI ( github.txt ).
+.B refresh
+updates official repo names locally from
+.B pacman -Ssq
+(invalidated when
+.I /var/lib/pacman/sync/*.db
+mtimes change) and refreshes the AUR package list from
+.I packages.gz
+using HTTP
+.B If-None-Match
+.RB ( ETag ,
+returning 304 Not Modified when unchanged).
+Pass
+.B \-\-tangled
+to explicitly seed
+.I tangled.txt
+with a bounded Bobbin sweep
+.RB ( \-\-max-pages ,
+default 5).
+System upgrades
+.RB ( maur ,
+.BR \-Syu ,
+.BR \-Sua )
+also piggyback a non-fatal refresh when the AUR index exceeds its 6-hour TTL
+(or immediately on
+.BR \-Syyu ).
+This index is used strictly for sub-20 ms zero-network shell
+.B <TAB>
+completion; installs, upgrades, and searches always resolve live upstream state.
 .TP
 .BI vote " [--dedup] <ref>" ", unvote <ref>"
 Explicitly star or unstar a Tangled repository on the acting user's PDS
@@ -444,7 +495,25 @@ policy, and active
 overrides).
 .TP
 .BI completions " bash|zsh|fish"
-Print shell completion scripts to stdout.
+Print dynamic shell completion scripts to stdout. All three shells delegate
+context-aware subcommand, flag, installed package
+.RB ( \-R* ,
+.BR \-Q* ),
+tracked package
+.RB ( review ,
+.BR "shell --from-ledger" ),
+and multi-forge available package
+.RB ( \-S ,
+.BR install ,
+.BR build ,
+.BR info ,
+.BR inspect ,
+.BR get ,
+.BR vote ,
+.BR feedback )
+completion to the fast zero-network
+.B maur __complete
+entrypoint (falling back to native filesystem completion for local paths).
 .TP
 .BR \-v ", " \-V ", " \-\-version ", " version
 Print the installed
@@ -1020,6 +1089,17 @@ Colon-separated extra Landlock read+exec or read-only paths.
 .TP
 .I $XDG_CONFIG_HOME/maur/config.kl
 Declarative user configuration.
+.TP
+.I $XDG_CACHE_HOME/maur/index/
+Local shell-completion index
+.RI ( repos.txt ,
+.IR aur.txt ,
+.IR aur.etag ,
+.IR tangled.txt ,
+.IR github.txt )
+populated by
+.BR "maur index refresh" ,
+system upgrades, and passive multi-forge discovery.
 .TP
 .I $XDG_CACHE_HOME/maur/packages/<pkgbase>
 Cached AUR git repositories and build directories.

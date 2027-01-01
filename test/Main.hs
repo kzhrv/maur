@@ -66,8 +66,26 @@ import Maur.Bump
   , verifyAssetDigest
   , verifySrcInfoFiles
   )
-import Maur.Cli (BumpOpts (..), CliAction (..), CommonFlags (..), ExportOpts (..), InitOpts (..), PushOpts (..), SourceScope (..), SourcesOp (..), UpgradeOpts (..), defaultBumpOpts, defaultCommonFlags, defaultExportOpts, defaultInitOpts, defaultPushOpts, defaultUpgradeOpts, parseCliArgs)
+import Maur.Cli (BumpOpts (..), CliAction (..), CommonFlags (..), ExportOpts (..), IndexOp (..), IndexRefreshOpts (..), InitOpts (..), PushOpts (..), SourceScope (..), SourcesOp (..), UpgradeOpts (..), defaultBumpOpts, defaultCommonFlags, defaultExportOpts, defaultIndexRefreshOpts, defaultInitOpts, defaultPushOpts, defaultUpgradeOpts, parseCliArgs)
 import Maur.Export (exportKbuildFile, isGeneratedPkgbuild)
+import Maur.Index
+  ( CompleteContext (..)
+  , CompleteFormat (..)
+  , CompleteItem (..)
+  , aurIndexFile
+  , classifyCompleteContext
+  , extractEtagHeader
+  , formatCompleteItem
+  , formatGithubIndexRef
+  , formatTangledIndexRef
+  , parseAurPackagesText
+  , parseLocalPacmanDirName
+  , recordGithubRefs
+  , recordTangledRefs
+  , reposIndexFile
+  , reposStampFile
+  , runComplete
+  )
 import Maur.Completions (ShellKind (..), parseShellKind, renderCompletions)
 import Maur.Config
   ( ColorMode (..)
@@ -4580,11 +4598,11 @@ testSourcesWithPrepareAndVerifyDiag inSandbox = do
       , Right ActVersion
       , Right ActVersion
       , Right ActVersion
-      , "0.2.2.0"
+      , "0.2.3.0"
       , ExitSuccess
-      , "maur 0.2.2.0"
+      , "maur 0.2.3.0"
       , ExitSuccess
-      , "maur 0.2.2.0"
+      , "maur 0.2.3.0"
       )
       ( parseCliArgs ["-v"]
       , parseCliArgs ["-V"]
@@ -4599,6 +4617,170 @@ testSourcesWithPrepareAndVerifyDiag inSandbox = do
 
   removeDirectoryRecursive tmp
   pure [rPlanSteps, rLive, rVersion]
+
+-- ---------------------------------------------------------------------------
+-- Local completion index (`Maur.Index`), `maur index`, & `maur __complete`
+
+testIndexAndShellCompletions :: IO [TestResult]
+testIndexAndShellCompletions = do
+  p <- getProcessID
+  let tmp  = "/tmp/maur-idx-test-" <> show p
+      cfg0 = (mkMaurConfig tmp) { cfgSources = ["aur", "tangled", "github"] }
+  createDirectoryIfMissing True tmp
+
+  -- 1. Pure parsers & formatters
+  rParsers <- assertEq "Maur.Index pure parsers (pacman local dir names, AUR packages.gz, ETag header, Tangled/GitHub refs)"
+    ( Just "qt-design-studio-bin"
+    , Just "rust"
+    , Nothing
+    , Nothing
+    , ["aur-a", "aur-b", "aur-z"]
+    , Just "\"6b381efc-94f89\""
+    , Just "alice.tngl.sh/maur//tangled"
+    , Nothing
+    , Just "gh:alice/maur//tangled"
+    )
+    ( parseLocalPacmanDirName "qt-design-studio-bin-4.8.3-1"
+    , parseLocalPacmanDirName "rust-1:1.101.0-1"
+    , parseLocalPacmanDirName "ALPM_DB_VERSION"
+    , parseLocalPacmanDirName ".hidden-1.0-1"
+    , parseAurPackagesText "# AUR package list\n\naur-z\naur-a\naur-b\naur-a\n"
+    , extractEtagHeader "HTTP/2 301\r\nETag: \"old\"\r\n\r\nHTTP/2 200\r\netag: \"6b381efc-94f89\"\r\n"
+    , formatTangledIndexRef "alice.tngl.sh" "maur" "tangled"
+    , formatTangledIndexRef "handle.invalid" "maur" ""
+    , formatGithubIndexRef "Alice" "Maur" "tangled"
+    )
+
+  -- 2. CLI parsing for `maur index` & `maur __complete`
+  rCli <- assertEq "CLI parses maur index [status|refresh] and maur __complete [--format=...] -- <words>"
+    ( Right (ActIndex IndexStatus)
+    , Right (ActIndex IndexStatus)
+    , Right (ActIndex (IndexRefresh defaultIndexRefreshOpts))
+    , Right (ActIndex (IndexRefresh defaultIndexRefreshOpts { iroAur = True, iroTangled = True, iroForce = True, iroMaxPages = 3 }))
+    , Right (ActComplete CmpPlain ["-S", "qt"])
+    , Right (ActComplete CmpFish ["-Rns", "ma"])
+    , Right (ActComplete CmpZsh ["--tangled", "-S", ""])
+    )
+    ( parseCliArgs ["index"]
+    , parseCliArgs ["index", "status"]
+    , parseCliArgs ["index", "refresh"]
+    , parseCliArgs ["index", "refresh", "--aur", "--tangled", "--force", "--max-pages=3"]
+    , parseCliArgs ["__complete", "--", "-S", "qt"]
+    , parseCliArgs ["__complete", "--format=fish", "--", "-Rns", "ma"]
+    , parseCliArgs ["__complete", "--format", "zsh", "--", "--tangled", "-S", ""]
+    )
+
+  -- 3. Context classification & output formatters (including zsh colon escaping)
+  rCtx <- assertEq "classifyCompleteContext routes installed/tracked/available/tangled/local-path cleanly & escapes zsh colons"
+    ( CtxTopLevel
+    , CtxInstalled (Set.singleton "foo")
+    , CtxLocalPath
+    , CtxLocalPath
+    , CtxTracked Set.empty
+    , CtxTracked Set.empty
+    , CtxTangledRefs Set.empty
+    , "gh\\:alice/maur:github"
+    , "gh:alice/maur\tgithub"
+    , "gh:alice/maur"
+    )
+    ( classifyCompleteContext [] "ins"
+    , classifyCompleteContext ["-Rns", "foo"] "ba"
+    , classifyCompleteContext ["-Qo"] "/usr/bin"
+    , classifyCompleteContext ["build"] "./local-pkg"
+    , classifyCompleteContext ["review", "--history"] "yay"
+    , classifyCompleteContext ["shell", "--from-ledger"] "yay"
+    , classifyCompleteContext ["vote"] "alice"
+    , formatCompleteItem CmpZsh (CompleteItem "gh:alice/maur" "github")
+    , formatCompleteItem CmpFish (CompleteItem "gh:alice/maur" "github")
+    , formatCompleteItem CmpPlain (CompleteItem "gh:alice/maur" "github")
+    )
+
+  -- 4. Isolated local index upsert, bindings.json + ledger.git merge, and scoped `runComplete`
+  createDirectoryIfMissing True (tmp </> "cache" </> "index")
+  createDirectoryIfMissing True (tmp </> "state" </> "reviewed")
+  createDirectoryIfMissing True (ledgerGitDir cfg0 </> "refs" </> "heads" </> "pkg")
+  writeFile (reposIndexFile cfg0) "ripgrep\nripgrep-all\n"
+  writeFile (reposStampFile cfg0) "99999999999\n"
+  writeFile (aurIndexFile cfg0) "qt-design-studio\nqt-design-studio-bin\nripgrep-git\n"
+  writeFile (tmp </> "state" </> "reviewed" </> "yay") "deadbeef\n"
+  writeFile (tmp </> "state" </> "reviewed" </> "yay.lock") ""
+  writeFile (ledgerGitDir cfg0 </> "refs" </> "heads" </> "pkg" </> "kline") "deadbeef\n"
+  recordTangledRefs cfg0 ["alice.tngl.sh/qt-design-studio-bin", "alice.tngl.sh/maur//tangled", "alice.tngl.sh/maur//tangled"]
+  recordGithubRefs cfg0 ["gh:alice/kline", "gh:alice/maur-bin"]
+  let bnd = PkgBinding
+        { pbSourceKind      = "tangled"
+        , pbSourceKey       = sourceKey (TangledSource "did:plc:r1" "")
+        , pbRepoDid         = Just "did:plc:r1"
+        , pbGithubRepoId    = Nothing
+        , pbGithubOwnerId   = Nothing
+        , pbPkgDir          = ""
+        , pbPkgBase         = "bound-demo"
+        , pbKnotHost        = Just "knot1.tangled.sh"
+        , pbOwnerDid        = Just "did:plc:a1"
+        , pbOwnerHandle     = Just "bob.tngl.sh"
+        , pbSlug            = Just "bound-demo"
+        , pbTrackingMode    = TrackDefaultBranch
+        , pbTrackedRef      = Just "main"
+        , pbInstalledCommit = Just "1111111111111111111111111111111111111111"
+        , pbInstalledVer    = "1.0-1"
+        , pbSplitSiblings   = ["bound-demo"]
+        }
+  _ <- upsertBindings cfg0 [("bound-demo", bnd)] >>= either (error . T.unpack) pure
+
+  -- Use a fake `pacman` script so repos stamp mismatch or fallback never touches host DB
+  let fakePac = tmp </> "fake-pacman"
+  writeFile fakePac "#!/bin/sh\nif [ \"$1\" = \"-Qsq\" ]; then printf 'glibc\\nqt-design-studio-bin\\n'; elif [ \"$1\" = \"-Ssq\" ]; then printf 'ripgrep\\nripgrep-all\\n'; fi\n"
+  setFileMode fakePac 0o755
+  let cfgTest = cfg0 { cfgPacmanBin = T.pack fakePac }
+
+  cInst    <- map ciValue <$> runComplete cfgTest ["-Rns", "qt"]
+  cTracked <- map ciValue <$> runComplete cfgTest ["review", "--history", ""]
+  cAvail   <- map (\it -> (ciValue it, ciDesc it)) <$> runComplete cfgTest ["-S", "ripg"]
+  cAurOnly <- map ciValue <$> runComplete cfgTest ["-S", "aur/qt"]
+  cGhColon <- map ciValue <$> runComplete cfgTest ["-S", "gh:alice/"]
+  cGhSlash <- map ciValue <$> runComplete cfgTest ["-S", "github/alice/"]
+  cTngSlug <- map ciValue <$> runComplete cfgTest ["-S", "--tangled", "qt"]
+  cGhSlug  <- map ciValue <$> runComplete cfgTest ["-S", "--github", "kline"]
+  cVote    <- map ciValue <$> runComplete cfgTest ["vote", "bob"]
+  cLocal   <- runComplete cfgTest ["build", "./"]
+
+  rComplete <- assertEq "runComplete resolves installed, tracked, repo+AUR, aur/, gh:/github/, --tangled/--github slug, bindings.json, and local path"
+    ( ["qt-design-studio-bin"]
+    , ["bound-demo", "kline", "yay"]
+    , [("ripgrep", "repo"), ("ripgrep-all", "repo"), ("ripgrep-git", "aur")]
+    , ["aur/qt-design-studio", "aur/qt-design-studio-bin"]
+    , ["gh:alice/kline", "gh:alice/maur-bin"]
+    , ["github/alice/kline", "github/alice/maur-bin"]
+    , ["alice.tngl.sh/qt-design-studio-bin"]
+    , ["gh:alice/kline"]
+    , ["bob.tngl.sh/bound-demo"]
+    , []
+    )
+    ( cInst
+    , cTracked
+    , cAvail
+    , cAurOnly
+    , cGhColon
+    , cGhSlash
+    , cTngSlug
+    , cGhSlug
+    , cVote
+    , cLocal
+    )
+
+  -- 5. Shell completion script syntax validation (`bash -n` and `maur __complete` delegation)
+  (ecBash, _, errBash) <- readProcessWithExitCode "bash" ["-n"] (T.unpack (renderCompletions ShellBash))
+  rShells <- assertEq "rendered bash/zsh/fish scripts delegate to maur __complete and pass bash -n"
+    (ExitSuccess, "", True, True, True)
+    ( ecBash
+    , errBash
+    , "maur __complete --format=plain" `T.isInfixOf` renderCompletions ShellBash
+    , "maur __complete --format=zsh"   `T.isInfixOf` renderCompletions ShellZsh
+    , "maur __complete --format=fish"  `T.isInfixOf` renderCompletions ShellFish
+    )
+
+  removeDirectoryRecursive tmp
+  pure [rParsers, rCli, rCtx, rComplete, rShells]
 
 -- ---------------------------------------------------------------------------
 -- Main
@@ -4633,6 +4815,7 @@ main = do
     , testKbuildPackageAndExport inSandbox
     , testSrcInfoSandboxAndOfflineVerify inSandbox
     , testSourcesWithPrepareAndVerifyDiag inSandbox
+    , testIndexAndShellCompletions
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]

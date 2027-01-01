@@ -182,9 +182,9 @@ pub struct GitCredentialArgs {
 
 #[derive(Debug, Args)]
 pub struct SearchArgs {
-    /// Zoekt query string (e.g. `file:(^|/)(PKGBUILD|KBUILD\.kl)$`).
-    #[arg(long)]
-    pub query: String,
+    /// Zoekt query string(s) (repeatable; multiple --query values run concurrently and merge hits).
+    #[arg(long, required = true)]
+    pub query: Vec<String>,
     /// Optional repo DID scope (`meta.did:<did>`).
     #[arg(long)]
     pub repo: Option<String>,

@@ -319,6 +319,137 @@ async fn search_falls_back_on_400_alternation_and_merges_dual_hits() {
 }
 
 #[tokio::test]
+async fn search_mints_fresh_nonce_per_page_and_runs_multi_query_concurrently() {
+    use maur_tangled::search::search_many_with_token_provider;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use wiremock::Respond;
+
+    struct ReplayCheckingResponder {
+        seen_auth: Mutex<HashSet<String>>,
+    }
+
+    impl Respond for ReplayCheckingResponder {
+        fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+            let auth = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let mut seen = self.seen_auth.lock().unwrap();
+            if !seen.insert(auth) {
+                return ResponseTemplate::new(401).set_body_json(json!({
+                    "error": "AuthenticationRequired",
+                    "message": "replay protection failed: JwtNonce has already been presented"
+                }));
+            }
+            let mut q = String::new();
+            let mut cursor = String::new();
+            for (k, v) in req.url.query_pairs() {
+                if k == "q" {
+                    q = v.into_owned();
+                } else if k == "cursor" {
+                    cursor = v.into_owned();
+                }
+            }
+            if q == "demo f:KBUILD.kl" && cursor.is_empty() {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "results": [
+                        {
+                            "repo": {
+                                "did": "did:plc:multi1",
+                                "owner": { "did": "did:plc:owner1", "handle": "alice.test" },
+                                "slug": "demo",
+                                "starCount": 5
+                            },
+                            "path": "KBUILD.kl",
+                            "commit": "dddddddddddddddddddddddddddddddddddddddd",
+                            "branches": ["main"]
+                        }
+                    ],
+                    "cursor": "p2"
+                }))
+            } else if q == "demo f:KBUILD.kl" && cursor == "p2" {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "results": [
+                        {
+                            "repo": {
+                                "did": "did:plc:multi2",
+                                "owner": { "did": "did:plc:owner2", "handle": "bob.test" },
+                                "slug": "demo-extra",
+                                "starCount": 2
+                            },
+                            "path": "sub/KBUILD.kl",
+                            "commit": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "branches": ["main"]
+                        }
+                    ]
+                }))
+            } else if q == "demo f:PKGBUILD" {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "results": [
+                        {
+                            "repo": {
+                                "did": "did:plc:multi1",
+                                "owner": { "did": "did:plc:owner1", "handle": "alice.test" },
+                                "slug": "demo",
+                                "starCount": 5
+                            },
+                            "path": "PKGBUILD",
+                            "commit": "dddddddddddddddddddddddddddddddddddddddd",
+                            "branches": ["main"]
+                        }
+                    ]
+                }))
+            } else {
+                ResponseTemplate::new(400).set_body_string("unexpected query")
+            }
+        }
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/org.tangled.temp.search.searchCode"))
+        .respond_with(ReplayCheckingResponder {
+            seen_auth: Mutex::new(HashSet::new()),
+        })
+        .mount(&server)
+        .await;
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let http = build_http_client().unwrap();
+    let resp = search_many_with_token_provider(
+        &http,
+        &server.uri(),
+        || {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(SecretString::from(format!("fresh-jwt-{n}"))) }
+        },
+        &["demo f:KBUILD.kl".into(), "demo f:PKGBUILD".into()],
+        &SearchOpts {
+            query: String::new(),
+            repo: None,
+            limit: 100,
+            max_pages: 5,
+            timeout: Duration::from_secs(10),
+            cursor: None,
+            fallback_queries: vec![],
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(resp.coverage, Coverage::Complete);
+    assert_eq!(resp.pages_fetched, 3);
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
+    assert_eq!(resp.hits.len(), 2);
+    let dual = resp.hits.iter().find(|h| h.repo_did == "did:plc:multi1").unwrap();
+    assert_eq!(dual.recipe_files, vec!["KBUILD.kl", "PKGBUILD"]);
+}
+
+#[tokio::test]
 async fn resolve_verified_two_sided_claim_stays_strictly_unauthenticated() {
     let appview = MockServer::start().await;
     let plc = MockServer::start().await;

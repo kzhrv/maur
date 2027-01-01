@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::time::{Duration, Instant};
 
+use futures::future::join_all;
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
@@ -69,15 +71,36 @@ pub fn build_http_client() -> Result<reqwest::Client> {
         .map_err(|e| Error::internal(format!("building HTTP client: {e}")))
 }
 
-/// Execute authenticated Bobbin `org.tangled.temp.search.searchCode` with
-/// cursor continuation across short/empty pages, dual-recipe `(repo_did, pkg_dir, commit)`
-/// deduplication, and optional 400-fallback queries.
+/// Execute authenticated Bobbin `org.tangled.temp.search.searchCode` using a
+/// fixed bearer token (convenience wrapper used in tests).
 pub async fn search_with_bearer(
     http: &reqwest::Client,
     appview_url: &str,
     bearer: &SecretString,
     opts: &SearchOpts,
 ) -> Result<SearchResponse> {
+    search_with_token_provider(
+        http,
+        appview_url,
+        || async { Ok(bearer.clone()) },
+        opts,
+    )
+    .await
+}
+
+/// Execute authenticated Bobbin `org.tangled.temp.search.searchCode`, minting a
+/// fresh single-use service-auth JWT per HTTP request to satisfy Bobbin's
+/// `JwtNonce` replay protection across pagination and fallback queries.
+pub async fn search_with_token_provider<F, Fut>(
+    http: &reqwest::Client,
+    appview_url: &str,
+    mint_token: F,
+    opts: &SearchOpts,
+) -> Result<SearchResponse>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<SecretString>>,
+{
     let query = opts.query.trim();
     if query.is_empty() {
         return Err(Error::invalid("search query must not be empty"));
@@ -96,7 +119,7 @@ pub async fn search_with_bearer(
     match run_single_query(
         http,
         &endpoint,
-        bearer,
+        &mint_token,
         query,
         opts.repo.as_deref(),
         limit,
@@ -117,7 +140,7 @@ pub async fn search_with_bearer(
                 let sub = run_single_query(
                     http,
                     &endpoint,
-                    bearer,
+                    &mint_token,
                     fb.trim(),
                     opts.repo.as_deref(),
                     limit,
@@ -127,12 +150,7 @@ pub async fn search_with_bearer(
                 )
                 .await?;
                 total_pages += sub.pages_fetched;
-                if matches!(sub.coverage, Coverage::ErrorPartial)
-                    || (matches!(sub.coverage, Coverage::Capped)
-                        && matches!(worst_coverage, Coverage::Complete))
-                {
-                    worst_coverage = sub.coverage;
-                }
+                worst_coverage = combine_coverage(worst_coverage, sub.coverage);
                 if sub.next_cursor.is_some() {
                     last_cursor = sub.next_cursor;
                 }
@@ -154,18 +172,112 @@ pub async fn search_with_bearer(
     }
 }
 
+/// Execute one or more Zoekt queries concurrently, minting a fresh single-use
+/// service-auth JWT for each HTTP request and merging/deduplicating hits by
+/// `(repo_did, pkg_dir, commit)`.
+pub async fn search_many_with_token_provider<F, Fut>(
+    http: &reqwest::Client,
+    appview_url: &str,
+    mint_token: F,
+    queries: &[String],
+    base_opts: &SearchOpts,
+) -> Result<SearchResponse>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<SecretString>>,
+{
+    let cleaned: Vec<&str> = queries
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return Err(Error::invalid("search query must not be empty"));
+    }
+    if cleaned.len() == 1 {
+        let mut opts = base_opts.clone();
+        opts.query = cleaned[0].to_owned();
+        return search_with_token_provider(http, appview_url, mint_token, &opts).await;
+    }
+
+    let mint_ref = &mint_token;
+    let futs = cleaned.into_iter().map(|q| {
+        let mut opts = base_opts.clone();
+        opts.query = q.to_owned();
+        async move {
+            search_with_token_provider(http, appview_url, || mint_ref(), &opts).await
+        }
+    });
+    let results = join_all(futs).await;
+
+    let mut merged: BTreeMap<(String, String, String), SearchHit> = BTreeMap::new();
+    let mut total_pages = 0usize;
+    let mut worst_coverage = Coverage::Complete;
+    let mut last_cursor = None;
+    let mut ok_count = 0usize;
+    let mut first_err: Option<Error> = None;
+
+    for res in results {
+        match res {
+            Ok(sub) => {
+                ok_count += 1;
+                total_pages += sub.pages_fetched;
+                worst_coverage = combine_coverage(worst_coverage, sub.coverage);
+                if sub.next_cursor.is_some() {
+                    last_cursor = sub.next_cursor;
+                }
+                for hit in sub.hits {
+                    merge_hit(&mut merged, hit);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "one concurrent search query failed");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                worst_coverage = Coverage::ErrorPartial;
+            }
+        }
+    }
+
+    if ok_count == 0 {
+        return Err(first_err.unwrap_or_else(|| Error::transport("all search queries failed")));
+    }
+
+    Ok(SearchResponse {
+        schema: SCHEMA_V1,
+        ok: true,
+        coverage: worst_coverage,
+        next_cursor: last_cursor,
+        pages_fetched: total_pages,
+        hits: merged.into_values().collect(),
+    })
+}
+
+fn combine_coverage(a: Coverage, b: Coverage) -> Coverage {
+    match (a, b) {
+        (Coverage::ErrorPartial, _) | (_, Coverage::ErrorPartial) => Coverage::ErrorPartial,
+        (Coverage::Capped, _) | (_, Coverage::Capped) => Coverage::Capped,
+        (Coverage::Complete, Coverage::Complete) => Coverage::Complete,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn run_single_query(
+async fn run_single_query<F, Fut>(
     http: &reqwest::Client,
     endpoint: &url::Url,
-    bearer: &SecretString,
+    mint_token: &F,
     query: &str,
     repo: Option<&str>,
     limit: usize,
     max_pages: usize,
     initial_cursor: Option<String>,
     deadline: Instant,
-) -> Result<SearchResponse> {
+) -> Result<SearchResponse>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<SecretString>>,
+{
     let mut merged: BTreeMap<(String, String, String), SearchHit> = BTreeMap::new();
     let mut cursor = initial_cursor;
     let mut pages_fetched = 0usize;
@@ -209,7 +321,10 @@ async fn run_single_query(
             }
         }
 
-        let page_result = fetch_page(http, url, bearer, remaining).await;
+        let page_result = match mint_token().await {
+            Ok(bearer) => fetch_page(http, url, &bearer, remaining).await,
+            Err(err) => Err(err),
+        };
         match page_result {
             Ok(raw) => {
                 pages_fetched += 1;

@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               maur
-version:            0.2.2.0
+version:            0.2.3.0
 synopsis:           Sandboxed Arch Linux AUR package orchestrator powered by kline
 description:
   maur orchestrates Arch Linux AUR package builds and upgrades on top of the
@@ -76,6 +76,7 @@ library
     Maur.Kbuild
     Maur.Pipeline
     Maur.Plan
+    Maur.Index
     Maur.Completions
     Maur.Cli
   other-modules:

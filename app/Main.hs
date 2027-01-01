@@ -6,15 +6,16 @@
 -- (@-Syu@, @-Syyu@, @-Sua@, @-Ss@, @-Si@, @-S@, @-Q*@, @-R*@, @-U*@, @-D*@, @-F*@).
 module Main (main) where
 
-import Control.Concurrent (forkIO, killThread, threadDelay)
-import Control.Exception (bracket)
+import Control.Concurrent (forkIO, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay)
+import Control.Exception (SomeException, bracket, throwIO, try)
 import Control.Monad (filterM, forM, forM_, void, when)
 import Data.ByteString qualified as BS
 import Data.Foldable qualified as F
+import Data.Int (Int64)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, nub, partition, sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -59,6 +60,8 @@ import Maur.Cli
   , CliAction (..)
   , CommonFlags (..)
   , ExportOpts (..)
+  , IndexOp (..)
+  , IndexRefreshOpts (..)
   , InitOpts (..)
   , PushOpts (..)
   , SourceScope (..)
@@ -148,6 +151,22 @@ import Maur.Graph
   , planUnifiedBuildOrder
   , resolveDepEnv
   , tangledRecipeToMeta
+  )
+import Maur.Index
+  ( CompleteFormat
+  , IndexRefreshOutcome (..)
+  , IndexSourceStats (..)
+  , IndexStatusReport (..)
+  , formatCompleteItem
+  , formatGithubIndexRef
+  , formatTangledIndexRef
+  , getIndexStatus
+  , recordGithubRefs
+  , recordTangledRefs
+  , refreshAurIndex
+  , refreshReposIndex
+  , refreshTangledIndex
+  , runComplete
   )
 import Maur.Kbuild (SourceSpec (..), defaultPkgArchivePath, packArchiveProg, parseSourceSpec, renderPkgInfo)
 import Maur.Ledger
@@ -331,6 +350,7 @@ usage = unlines
   , "  maur -G | get <ref> [dest]           Clone an AUR, Tangled, or GitHub package repo locally"
   , "  maur auth <login|status|switch|logout|setup-git> Manage Tangled ATProto sessions & git credentials"
   , "  maur sources [list|verify|prune]     Inspect, verify, or prune local bindings.json provenance"
+  , "  maur index [status|refresh]          Inspect or refresh local shell-completion package index"
   , "  maur vote [--dedup] <ref>            Explicitly star a Tangled repository on your PDS"
   , "  maur unvote <ref>                    Remove all star records for a Tangled repo on your PDS"
   , "  maur feedback [list|post|setup] ...  Inspect, post to, or set up canonical Tangled feedback threads"
@@ -892,7 +912,9 @@ resolveTangledTarget cfg fl target = do
         _                       -> ("", Nothing)
   _ <- either (dieCode 2) pure (mergePkgDirOverride inlineDir (cfDir fl))
   _ <- either (dieCode 2) pure (mergeGitRefOverride inlineRef (cfGitRef fl))
-  tangledResolve cfg target (cfDir fl) (cfGitRef fl) >>= either dieTangled pure
+  repo <- tangledResolve cfg target (cfDir fl) (cfGitRef fl) >>= either dieTangled pure
+  recordTangledRefs cfg (maybeToList (trrOwnerHandle repo >>= \h -> formatTangledIndexRef h (trrSlug repo) (trrPkgDir repo)))
+  pure repo
 
 tangledTrackingModeFor :: Maybe Text -> TangledResolvedRepo -> TrackingMode
 tangledTrackingModeFor Nothing _ = TrackDefaultBranch
@@ -901,14 +923,16 @@ tangledTrackingModeFor (Just r) repo
   | T.length r >= 40 && T.all (\c -> c `elem` ("0123456789abcdefABCDEF" :: String)) r = TrackCommit
   | otherwise = TrackBranch
 
-resolveGithubTarget :: CommonFlags -> Text -> IO GithubResolvedRepo
-resolveGithubTarget fl target = do
+resolveGithubTarget :: MaurConfig -> CommonFlags -> Text -> IO GithubResolvedRepo
+resolveGithubTarget cfg fl target = do
   parsed <- either (dieCode 2) pure (parseTargetRef target)
   case parsed of
     RefGithub owner repo inlineDir inlineRef -> do
       dir  <- either (dieCode 2) pure (mergePkgDirOverride inlineDir (cfDir fl))
       mRef <- either (dieCode 2) pure (mergeGitRefOverride inlineRef (cfGitRef fl))
-      githubResolve owner repo dir mRef >>= either die pure
+      res <- githubResolve owner repo dir mRef >>= either die pure
+      recordGithubRefs cfg (maybeToList (formatGithubIndexRef (ghrOwner res) (ghrRepo res) (ghrPkgDir res)))
+      pure res
     _ -> dieCode 2 ("expected a GitHub reference (github/<owner>/<repo>, gh:<owner>/<repo>, or https://github.com/...), got: " <> target)
 
 githubTrackingModeFor :: Maybe Text -> GithubResolvedRepo -> TrackingMode
@@ -1005,6 +1029,12 @@ printTangledInfo rec = do
     TIO.putStrLn ("Warning     : " <> w)
   TIO.putStrLn ""
 
+spawnAsync :: IO a -> IO (IO a)
+spawnAsync act = do
+  mv <- newEmptyMVar
+  _ <- forkIO (try @SomeException act >>= putMVar mv)
+  pure (takeMVar mv >>= either throwIO pure)
+
 runSearchAction :: MaurConfig -> SourceScope -> Maybe ColorMode -> Bool -> [Text] -> IO ()
 runSearchAction cfg0 scope mCol includeRepo qs = do
   let cfg  = cfg0 { cfgColor = fromMaybe (cfgColor cfg0) mCol }
@@ -1013,9 +1043,29 @@ runSearchAction cfg0 scope mCol includeRepo qs = do
     _ <- runStage (pacmanPassProg cfg False ("-Ss" : map T.unpack qs))
     pure ()
   let q = T.unwords qs
-  when ("aur" `elem` srcs) $ do
-    installedMap <- either (const Map.empty) id <$> queryInstalled cfg
-    pkgs <- sortSearchResults q <$> (aurSearch cfg q >>= either die pure)
+      wantAur     = "aur" `elem` srcs
+      wantTangled = "tangled" `elem` srcs
+      wantGithub  = "github" `elem` srcs
+
+  -- Launch all enabled remote forge queries concurrently (safe on -V0 RTS
+  -- because child subprocess pipes multiplex via GHC's non-blocking IO manager).
+  mWaitAur <- if wantAur
+    then Just <$> spawnAsync ((,) <$> (either (const Map.empty) id <$> queryInstalled cfg) <*> aurSearch cfg q)
+    else pure Nothing
+  mWaitTangled <- if wantTangled
+    then
+      let zq  = q <> " file:(^|/)(PKGBUILD|KBUILD\\.kl)$"
+          fbs = [q <> " file:(^|/)PKGBUILD$", q <> " file:(^|/)KBUILD\\.kl$"]
+      in Just <$> spawnAsync (tangledSearch cfg zq fbs 10)
+    else pure Nothing
+  mWaitGithub <- if wantGithub
+    then Just <$> spawnAsync (githubSearch q)
+    else pure Nothing
+
+  -- Print results in deterministic AUR -> Tangled -> GitHub order as each completes
+  forM_ mWaitAur $ \awaitAur -> do
+    (installedMap, eAur) <- awaitAur
+    pkgs <- sortSearchResults q <$> either die pure eAur
     forM_ pkgs $ \p -> do
       let instTag = case Map.lookup (aurName p) installedMap of
             Nothing -> ""
@@ -1030,10 +1080,9 @@ runSearchAction cfg0 scope mCol includeRepo qs = do
           <> ood <> instTag
       when (not (T.null (aurDesc p))) $
         TIO.putStrLn ("    " <> aurDesc p)
-  when ("tangled" `elem` srcs) $ do
-    let zq = q <> " file:(^|/)(PKGBUILD|KBUILD\\.kl)$"
-        fbs = [q <> " file:(^|/)PKGBUILD$", q <> " file:(^|/)KBUILD\\.kl$"]
-    eSr <- tangledSearch cfg zq fbs 10
+
+  forM_ mWaitTangled $ \awaitTangled -> do
+    eSr <- awaitTangled
     case eSr of
       Left err@(TangledErrAuth _ _) | scope /= ScopeTangledOnly ->
         TIO.hPutStrLn stderr ("note: Tangled search skipped (" <> renderTangledError err <> ")")
@@ -1041,6 +1090,8 @@ runSearchAction cfg0 scope mCol includeRepo qs = do
         TIO.hPutStrLn stderr ("note: Tangled search skipped (" <> renderTangledError err <> ")")
       Left err -> dieTangled err
       Right sr -> do
+        recordTangledRefs cfg
+          (mapMaybe (\h -> formatTangledIndexRef (tshOwnerHandle h) (tshSlug h) (tshPkgDir h)) (tsrHits sr))
         forM_ (tsrHits sr) $ \h -> do
           let dirPart = if T.null (tshPkgDir h) then "" else "//" <> tshPkgDir h
               recipes = T.intercalate "+" (tshRecipeFiles h)
@@ -1056,13 +1107,16 @@ runSearchAction cfg0 scope mCol includeRepo qs = do
             TIO.hPutStrLn stderr "warning: Tangled search coverage was capped (hit page budget); refine query for complete results."
           CovErrorPartial ->
             TIO.hPutStrLn stderr "warning: Tangled search returned partial results due to an upstream error."
-  when ("github" `elem` srcs) $ do
-    eGh <- githubSearch q
+
+  forM_ mWaitGithub $ \awaitGithub -> do
+    eGh <- awaitGithub
     case eGh of
       Left err | scope /= ScopeGithubOnly ->
         TIO.hPutStrLn stderr ("note: GitHub search skipped (" <> err <> ")")
       Left err -> die err
       Right (hits, usedCode) -> do
+        recordGithubRefs cfg
+          (mapMaybe (\h -> formatGithubIndexRef (gshOwner h) (gshRepo h) (gshPkgDir h)) hits)
         forM_ hits $ \h -> do
           let dirPart = if T.null (gshPkgDir h) then "" else "//" <> gshPkgDir h
               recipes = T.intercalate "+" (gshRecipeFiles h)
@@ -1088,7 +1142,7 @@ runInfoAction cfg0 scope mCol includeRepo rawNames = do
       printTangledInfo rec
   when (not (null githubRefs)) $
     forM_ githubRefs $ \gref -> do
-      repo <- resolveGithubTarget defaultCommonFlags gref
+      repo <- resolveGithubTarget cfg defaultCommonFlags gref
       rec  <- fetchGithubRemoteRecipe cfg repo >>= either die pure
       printGithubInfo rec
   let (explAur, bareNames) = partition ("aur/" `T.isPrefixOf`) nonForge
@@ -1146,7 +1200,7 @@ runGetAction cfg0 fl rawRef mDest = do
     RefAur nm -> cloneAur nm
     RefBare nm -> cloneAur nm
     RefGithub {} -> do
-      repo <- resolveGithubTarget fl rawRef
+      repo <- resolveGithubTarget cfg fl rawRef
       let dest = fromMaybe (T.unpack (ghrRepo repo)) mDest
       TIO.putStrLn ("==> Cloning GitHub repo " <> ghrOwner repo <> "/" <> ghrRepo repo <> " (repo_id=" <> ghrRepoId repo <> ") -> " <> T.pack dest)
       (ec, _, err) <- readProcessWithExitCode "git" ["clone", T.unpack (ghrGitUrl repo), dest] ""
@@ -1503,7 +1557,7 @@ resolveUnifiedDepEnv cfg scope initialMetas installed repoSet bindings =
         Just qualRef ->
           if isGithubSyntax qualRef
             then do
-              repo <- resolveGithubTarget defaultCommonFlags qualRef
+              repo <- resolveGithubTarget cfg defaultCommonFlags qualRef
               rec  <- fetchGithubRemoteRecipe cfg repo >>= either die pure
               let pm = githubRecipeToMeta rec (githubTrackingModeFor Nothing repo) nm
               goOne srcs (pm : acc) rest
@@ -1920,6 +1974,10 @@ runUpgrade cfg0 uo = do
         rc <- runStage (stageSync cfg (uoForceRefresh uo))
         when (rc /= 0) (exitInt rc)
 
+  -- Refresh local completion index (repos from updated sync DB; AUR conditional ETag if >6h stale or -Syyu)
+  when (not (cfDryRun fl)) $
+    refreshIndexOnUpgrade cfg srcs (uoRepoOnly uo) (uoForceRefresh uo)
+
   when (uoRepoOnly uo) (exitWith ExitSuccess)
 
   bindings     <- either (const emptyBindingsStore) id <$> readBindings cfg
@@ -2136,6 +2194,12 @@ dispatchAction cfg0 action =
     ActSources op ->
       runSourcesAction cfg0 op
 
+    ActIndex op ->
+      runIndexAction cfg0 op
+
+    ActComplete fmt ws ->
+      runCompleteAction cfg0 fmt ws
+
     ActVote fl ref dedup ->
       runVoteAction (applyCommonFlags fl cfg0) fl ref dedup
 
@@ -2194,7 +2258,7 @@ dispatchAction cfg0 action =
           rec <- fetchAurRemoteRecipe cfg0 nm >>= either die pure
           printAurRemoteInfo rec
         RefGithub {} -> do
-          repo <- resolveGithubTarget defaultCommonFlags (T.pack target)
+          repo <- resolveGithubTarget cfg0 defaultCommonFlags (T.pack target)
           rec  <- fetchGithubRemoteRecipe cfg0 repo >>= either die pure
           printGithubInfo rec
         _ | isTangledTargetRef parsed -> do
@@ -2263,7 +2327,7 @@ dispatchAction cfg0 action =
           TIO.putStr (cbpPlanKl compiled)
         RefGithub {} -> do
           ensureWorkDirs cfg
-          repo <- resolveGithubTarget fl target
+          repo <- resolveGithubTarget cfg fl target
           let src      = GithubSource (T.toLower (ghrOwner repo)) (T.toLower (ghrRepo repo)) (ghrPkgDir repo)
               sKey     = sourceKey src
               cloneDir = githubCloneDir (cfgCacheDir cfg) (ghrOwner repo) (ghrRepo repo)
@@ -2338,7 +2402,7 @@ dispatchAction cfg0 action =
               else if isGithubSyntax target
                 then do
                   ensureWorkDirs cfg
-                  repo <- resolveGithubTarget fl target
+                  repo <- resolveGithubTarget cfg fl target
                   let src      = GithubSource (T.toLower (ghrOwner repo)) (T.toLower (ghrRepo repo)) (ghrPkgDir repo)
                       sKey     = sourceKey src
                       cloneDir = githubCloneDir (cfgCacheDir cfg) (ghrOwner repo) (ghrRepo repo)
@@ -2394,7 +2458,7 @@ dispatchAction cfg0 action =
       parsed <- either (dieCode 2) pure (parseTargetRef rawTarget)
       case parsed of
         RefGithub {} -> do
-          repo <- resolveGithubTarget defaultCommonFlags rawTarget
+          repo <- resolveGithubTarget cfg0 defaultCommonFlags rawTarget
           let src = GithubSource (T.toLower (ghrOwner repo)) (T.toLower (ghrRepo repo)) (ghrPkgDir repo)
           mTok <- if ghrPrivate repo then githubFetchToken else pure Nothing
           rc <- runPosix [] (stageFetchSource cfg0 src (ghrGitUrl repo) (Just (ghrResolvedRef repo)) (Just (ghrCommitOid repo)) mTok)
@@ -2420,7 +2484,7 @@ dispatchAction cfg0 action =
       parsed <- either (dieCode 2) pure (parseTargetRef rawTarget)
       case parsed of
         RefGithub {} -> do
-          repo <- resolveGithubTarget fl rawTarget
+          repo <- resolveGithubTarget cfg fl rawTarget
           let src      = GithubSource (T.toLower (ghrOwner repo)) (T.toLower (ghrRepo repo)) (ghrPkgDir repo)
               sKey     = sourceKey src
               cloneDir = githubCloneDir (cfgCacheDir cfg) (ghrOwner repo) (ghrRepo repo)
@@ -2780,7 +2844,7 @@ resolveRequestedTargets cfg fl _scope srcs bindings = go [] [] Map.empty
       parsed <- either (dieCode 2) pure (parseTargetRef raw)
       if isGithubTargetRef parsed
         then do
-          repo <- resolveGithubTarget fl raw
+          repo <- resolveGithubTarget cfg fl raw
           rec  <- fetchGithubRemoteRecipe cfg repo >>= either die pure
           when (not (ghmHasKbuild rec || ghmHasSrcInfo rec)) $
             die ("cannot plan GitHub package " <> raw <> ": missing .SRCINFO (and no KBUILD.kl); inspect with `maur inspect " <> raw <> "` first.")
@@ -2935,7 +2999,7 @@ resolveFeedbackTarget cfg fl rawRef = do
       rec <- fetchAurRemoteRecipe cfg nm >>= either die pure
       followCrossForgeUri ("aur/" <> nm) (armFeedbackUri rec)
     RefGithub {} -> do
-      ghRepo <- resolveGithubTarget fl rawRef
+      ghRepo <- resolveGithubTarget cfg fl rawRef
       rec    <- fetchGithubRemoteRecipe cfg ghRepo >>= either die pure
       let lbl = "github/" <> ghrOwner ghRepo <> "/" <> ghrRepo ghRepo
                   <> (if T.null (ghrPkgDir ghRepo) then "" else "//" <> ghrPkgDir ghRepo)
@@ -3146,6 +3210,7 @@ runInitAction cfg opts = do
       (ecRem, _, errRem) <- readProcessWithExitCode "git" ["-C", targetDir, "remote", "add", "origin", T.unpack remoteUrl] ""
       when (ecRem /= ExitSuccess) (die ("git remote add origin failed: " <> T.strip (T.pack errRem)))
       wireGitCredentialHelper cfg targetDir (tcrKnotHost created)
+      recordTangledRefs cfg (maybeToList (formatTangledIndexRef (tcrOwnerHandle created) (tcrSlug created) ""))
       TIO.putStrLn ("==> Created Tangled repo: " <> tcrRepoDid created <> " (" <> tcrWebUrl created <> ")")
       TIO.putStrLn ("  -> origin = " <> remoteUrl)
       if ioNoFeedback opts
@@ -3489,7 +3554,79 @@ runPushAction cfg opts = do
                   exitInt c
             else
               TIO.putStrLn ("  -> Skipping --tags on " <> grName r <> " [aur] (aurweb rejects refs/tags/*).")
+        case grKind r of
+          ForgeGithub o repoNm -> recordGithubRefs cfg (maybeToList (formatGithubIndexRef o repoNm (fromMaybe "" (poDir opts))))
+          _                    -> pure ()
       TIO.putStrLn ("==> Push complete (" <> T.intercalate ", " (map grName targets) <> ").")
+
+-- ---------------------------------------------------------------------------
+-- Local completion index & fast zero-network completion (`maur index`, `__complete`)
+
+formatAgeSecs :: Maybe Int64 -> Text
+formatAgeSecs Nothing = "never"
+formatAgeSecs (Just s)
+  | s < 60    = T.pack (show s) <> "s ago"
+  | s < 3600  = T.pack (show (s `div` 60)) <> "m ago"
+  | s < 86400 = T.pack (show (s `div` 3600)) <> "h ago"
+  | otherwise = T.pack (show (s `div` 86400)) <> "d ago"
+
+formatIndexStats :: IndexSourceStats -> Text
+formatIndexStats st
+  | not (issExists st) = "(not cached; run `maur index refresh`)"
+  | otherwise =
+      T.pack (show (issCount st)) <> " entries (updated " <> formatAgeSecs (issAgeSecs st)
+        <> maybe "" (\d -> ", " <> d) (issDetail st) <> ")"
+
+runIndexAction :: MaurConfig -> IndexOp -> IO ()
+runIndexAction cfg IndexStatus = do
+  rep <- getIndexStatus cfg
+  TIO.putStrLn ("index_dir : " <> T.pack (isrDir rep))
+  TIO.putStrLn ("installed : " <> T.pack (show (isrInstalled rep)) <> " (live /var/lib/pacman/local)")
+  TIO.putStrLn ("tracked   : " <> T.pack (show (isrTracked rep)) <> " (live bindings.json + ledger.git)")
+  TIO.putStrLn ("repos     : " <> formatIndexStats (isrRepos rep))
+  TIO.putStrLn ("aur       : " <> formatIndexStats (isrAur rep))
+  TIO.putStrLn ("tangled   : " <> formatIndexStats (isrTangled rep))
+  TIO.putStrLn ("github    : " <> formatIndexStats (isrGithub rep))
+runIndexAction cfg (IndexRefresh opts) = do
+  let anyExplicit = iroAur opts || iroTangled opts || iroRepos opts
+      doRepos     = if anyExplicit then iroRepos opts else True
+      doAur       = if anyExplicit then iroAur opts else "aur" `elem` cfgSources cfg
+      doTangled   = iroTangled opts
+      force       = iroForce opts
+  when doRepos $ do
+    eR <- refreshReposIndex cfg force
+    case eR of
+      Left err -> TIO.hPutStrLn stderr ("maur: warning: repos index refresh failed: " <> err)
+      Right (RefreshUpdated n)     -> TIO.putStrLn ("==> repos index: updated (" <> T.pack (show n) <> " packages)")
+      Right (RefreshNotModified n) -> TIO.putStrLn ("==> repos index: unchanged (" <> T.pack (show n) <> " packages)")
+      Right (RefreshFresh n)       -> TIO.putStrLn ("==> repos index: up to date (" <> T.pack (show n) <> " packages)")
+  when doAur $ do
+    eA <- refreshAurIndex cfg True
+    case eA of
+      Left err -> TIO.hPutStrLn stderr ("maur: warning: AUR index refresh failed: " <> err)
+      Right (RefreshUpdated n)     -> TIO.putStrLn ("==> aur index: downloaded (" <> T.pack (show n) <> " packages)")
+      Right (RefreshNotModified n) -> TIO.putStrLn ("==> aur index: 304 Not Modified (" <> T.pack (show n) <> " packages)")
+      Right (RefreshFresh n)       -> TIO.putStrLn ("==> aur index: fresh within TTL (" <> T.pack (show n) <> " packages)")
+  when doTangled $ do
+    eT <- refreshTangledIndex cfg (iroMaxPages opts)
+    case eT of
+      Left err -> die err
+      Right (fetched, total) ->
+        TIO.putStrLn ("==> tangled index: seeded " <> T.pack (show fetched) <> " hit(s) (" <> T.pack (show total) <> " unique refs cached)")
+
+refreshIndexOnUpgrade :: MaurConfig -> [Text] -> Bool -> Bool -> IO ()
+refreshIndexOnUpgrade cfg srcs repoOnly forceRefresh = do
+  _ <- refreshReposIndex cfg False
+  when (not repoOnly && "aur" `elem` srcs) $ do
+    eA <- refreshAurIndex cfg forceRefresh
+    case eA of
+      Left err -> TIO.hPutStrLn stderr ("maur: note: AUR completion index refresh skipped (" <> err <> ")")
+      Right _  -> pure ()
+
+runCompleteAction :: MaurConfig -> CompleteFormat -> [Text] -> IO ()
+runCompleteAction cfg fmt ws = do
+  items <- runComplete cfg ws
+  forM_ items (TIO.putStrLn . formatCompleteItem fmt)
 
 -- ---------------------------------------------------------------------------
 -- Upstream version discovery & atomic recipe bumping (`maur bump`)

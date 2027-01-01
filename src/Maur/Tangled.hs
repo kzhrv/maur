@@ -44,6 +44,7 @@ module Maur.Tangled
   , findTangledHelper
   , tangledResolve
   , tangledSearch
+  , tangledSearchMany
   , tangledBlob
   , tangledPushToken
   , tangledFetchToken
@@ -735,12 +736,15 @@ tangledResolve cfg target mDir mRef = do
         Right res   -> Right res
 
 tangledSearch :: MaurConfig -> Text -> [Text] -> Int -> IO (Either TangledError TangledSearchResult)
-tangledSearch cfg query fallbacks maxPages = do
+tangledSearch cfg query fallbacks maxPages =
+  tangledSearchMany cfg [query] fallbacks maxPages
+
+tangledSearchMany :: MaurConfig -> [Text] -> [Text] -> Int -> IO (Either TangledError TangledSearchResult)
+tangledSearchMany cfg queries fallbacks maxPages = do
   let args =
-        [ "search"
-        , "--query", T.unpack query
-        , "--max-pages", show (max 1 maxPages)
-        ]
+        ["search"]
+        ++ concatMap (\q -> ["--query", T.unpack q]) queries
+        ++ ["--max-pages", show (max 1 maxPages)]
         ++ concatMap (\fb -> ["--fallback-query", T.unpack fb]) fallbacks
   eRaw <- runHelperJson cfg args
   pure $ case eRaw of
